@@ -3,7 +3,7 @@
 
 #include <Arduino.h>
 
-#include "jogo_velha.h"
+#include "menu_jogos.h"
 #include "sistema.h"
 #include "tela.h"
 
@@ -11,7 +11,7 @@ namespace {
 
 constexpr int PINO_LUZ = 34;  // sensor de luz (LDR) da própria placa
 constexpr int BOTAO_Y = 142, BOTAO_A = 32;
-constexpr int JOGO_X = 12, JOGO_L = 180;
+constexpr int JOGOS_X = 12, JOGOS_L = 180;
 constexpr int VERIFICAR_X = 208, VERIFICAR_L = 100;
 
 // Cores em RGB888
@@ -63,24 +63,32 @@ void telaPrincipal(const sistema::Estado &e, int luz, bool alerta) {
   escrever("v" + String(sistema::versao()) + "  " + (e.wifi ? e.ip : "sem Wi-Fi"),
            12, 200, FRACO, FUNDO);
   escrever(e.mensagem, 12, 220, FRACO, FUNDO);
-  tela.fillRoundRect(JOGO_X, BOTAO_Y, JOGO_L, BOTAO_A, 6, FAIXA);
-  escrever("Jogo da velha", JOGO_X + 38, BOTAO_Y + 8, TEXTO, FAIXA);
+  tela.fillRoundRect(JOGOS_X, BOTAO_Y, JOGOS_L, BOTAO_A, 6, FAIXA);
+  escrever("Jogos", JOGOS_X + 70, BOTAO_Y + 8, TEXTO, FAIXA);
   tela.fillRoundRect(VERIFICAR_X, BOTAO_Y, VERIFICAR_L, BOTAO_A, 6, FAIXA);
   escrever("Verificar", VERIFICAR_X + 14, BOTAO_Y + 8, TEXTO, FAIXA);
 }
 
 // Verdadeiro só no início de cada toque. Exige 60 ms sem contato antes de aceitar
 // outro: a tela resistiva pode falhar por um instante com o dedo ainda apoiado.
-bool novoToque(int32_t &x, int32_t &y) {
+// `contato` fica verdadeiro enquanto o dedo está na tela, com a última posição lida.
+bool novoToque(int32_t &x, int32_t &y, bool &contato) {
   static bool apoiado = false;
   static uint32_t visto = 0;
+  static int32_t ux = 0, uy = 0;
   if (tela.getTouch(&x, &y)) {
     visto = millis();
+    ux = x;
+    uy = y;
+    contato = true;
     bool novo = !apoiado;
     apoiado = true;
     return novo;
   }
   if (apoiado && millis() - visto > 60) apoiado = false;
+  x = ux;
+  y = uy;
+  contato = apoiado;
   return false;
 }
 
@@ -97,23 +105,23 @@ void app::iniciar() {
 void app::atualizar() {
   static uint32_t ultimo = 0;
   int32_t x = 0, y = 0;
-  bool toque = novoToque(x, y);
+  bool contato = false, toque = novoToque(x, y, contato);
 
   sistema::Estado e = sistema::estado();
-  // As telas do sistema têm prioridade sobre o jogo.
+  // As telas do sistema têm prioridade sobre os jogos.
   bool telaDoSistema = e.portalRede[0] || e.atualizando;
   if (jogando && !telaDoSistema) {
     if (desenhado.length()) {  // voltou de uma tela do sistema
       desenhado = "";
-      jogo_velha::redesenhar();
+      menu_jogos::redesenhar();
     }
-    jogando = jogo_velha::atualizar(toque, x, y);
+    jogando = menu_jogos::atualizar(toque, contato, x, y);
   } else if (toque && !telaDoSistema) {
     if (noBotao(x, y, VERIFICAR_X, VERIFICAR_L)) sistema::verificarAgora();
-    if (noBotao(x, y, JOGO_X, JOGO_L)) {
+    if (noBotao(x, y, JOGOS_X, JOGOS_L)) {
       jogando = true;
       desenhado = "";
-      jogo_velha::abrir();
+      menu_jogos::abrir();
       return;
     }
   }

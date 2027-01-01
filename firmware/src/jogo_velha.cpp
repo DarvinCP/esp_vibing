@@ -25,7 +25,7 @@ struct Botao {
 constexpr Botao FACIL{20, 76, 136, 48, "Fácil"};
 constexpr Botao DIFICIL{164, 76, 136, 48, "Difícil"};
 constexpr Botao DUPLA{20, 136, 280, 44, "Dois jogadores"};
-constexpr Botao VOLTAR{20, 192, 280, 36, "Voltar ao painel"};
+constexpr Botao VOLTAR{20, 192, 280, 36, "Voltar aos jogos"};
 constexpr Botao NOVA{228, 146, 84, 38, "Nova"};
 constexpr Botao MENU{228, 192, 84, 38, "Menu"};
 
