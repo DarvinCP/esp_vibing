@@ -209,6 +209,8 @@ void conectarWifi() {
     strlcpy(est.portalRede, "CYD-Config", sizeof(est.portalRede));
     strlcpy(est.portalSenha, senha, sizeof(est.portalSenha));
   });
+  // Também pelo cabo, caso a tela não funcione.
+  Serial.printf("\n>>> Rede: CYD-Config   Senha: %s\n\n", senha);
   while (!wm.startConfigPortal("CYD-Config", senha)) delay(1000);
   comTrava([] { est.portalRede[0] = est.portalSenha[0] = 0; });
   WiFi.setAutoReconnect(true);

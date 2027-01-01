@@ -1,8 +1,22 @@
 #pragma once
-// A LovyanGFX detecta sozinha o painel da ESP32-2432S028 (ILI9341 ou ST7789)
-// e configura também o toque (XPT2046) e a luz de fundo.
-#define LGFX_ESP32_2432S028
+// Tela da ESP32-2432S028. Há placas com painel ILI9341 e com ST7789: a escolha é
+// feita em iniciarTela() e pode ser trocada com um toque curto no botão BOOT.
+#define LGFX_USE_V1
 #include <LovyanGFX.hpp>
-#include <LGFX_AUTODETECT.hpp>
+
+class LGFX : public lgfx::LGFX_Device {
+ public:
+  void configurar(bool st7789);
+
+ private:
+  lgfx::Panel_ILI9341 ili_;
+  lgfx::Panel_ST7789 st_;
+  lgfx::Bus_SPI bus_;
+  lgfx::Light_PWM luz_;
+  lgfx::Touch_XPT2046 toque_;
+};
 
 extern LGFX tela;
+
+void iniciarTela();
+void verificarTrocaDePainel();  // chamar em todo loop()

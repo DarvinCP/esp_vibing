@@ -4,14 +4,10 @@
 #include "sistema.h"
 #include "tela.h"
 
-LGFX tela;
-
 void setup() {
   Serial.begin(115200);
   sistema::iniciar();  // primeiro: garante o OTA mesmo se o resto falhar
-  tela.init();
-  tela.setRotation(1);
-  tela.setBrightness(180);
+  iniciarTela();
   if (sistema::modoSeguro()) {
     tela.fillScreen(0x000000U);
     tela.setFont(&fonts::efontJA_16);
@@ -28,5 +24,6 @@ void setup() {
 void loop() {
   if (!sistema::modoSeguro()) app::atualizar();
   sistema::batimento();
+  verificarTrocaDePainel();
   delay(5);
 }
