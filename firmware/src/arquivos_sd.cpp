@@ -5,12 +5,14 @@
 #include <SPI.h>
 #include <esp_http_server.h>
 #include <mbedtls/base64.h>
+#include <time.h>
 
 #include <memory>
 #include <new>
 
 #include "arquivos_pagina.h"
 #include "arquivos_util.h"
+#include "arquivos_zip.h"
 #include "sistema.h"
 #include "tela.h"
 
@@ -21,6 +23,7 @@ namespace {
 // Cartão no segundo SPI (VSPI); a tela usa o outro.
 constexpr int SD_CLK = 18, SD_MISO = 19, SD_MOSI = 23, SD_CS = 5;
 constexpr size_t BLOCO = 4096;
+constexpr int MAX_NIVEIS = 12;  // pastas dentro de pastas, no zip
 
 constexpr uint32_t FUNDO = 0x10161DU, FAIXA = 0x1F6F54U, TEXTO = 0xF2F4F5U;
 constexpr uint32_t FRACO = 0x9AA7B0U, CINZA = 0x2A353FU;
@@ -181,6 +184,121 @@ esp_err_t baixar(httpd_req_t *r) {
   return ESP_OK;
 }
 
+// --- Pasta inteira, em .zip ---
+
+uint32_t dataDos(time_t t) {
+  struct tm d;
+  if (!localtime_r(&t, &d) || d.tm_year < 80 || d.tm_year > 207) return arquivos_zip::DATA_VAZIA;
+  return (uint32_t)(d.tm_year - 80) << 25 | (d.tm_mon + 1) << 21 | d.tm_mday << 16 |
+         d.tm_hour << 11 | d.tm_min << 5 | d.tm_sec / 2;
+}
+
+// `caminho` e `nome` terminam em "/". Os dois são reaproveitados para poupar memória.
+bool percorrer(std::string &caminho, std::string &nome, int nivel,
+               const arquivos_zip::Visita &visita) {
+  if (nivel > MAX_NIVEIS) return false;
+  File d = SD.open(caminho.size() > 1 ? caminho.substr(0, caminho.size() - 1).c_str() : "/");
+  if (!d || !d.isDirectory()) return false;
+  size_t nc = caminho.size(), nn = nome.size();
+  while (aberto) {
+    File f = d.openNextFile();
+    if (!f) return true;
+    arquivos_zip::Item i;
+    i.pasta = f.isDirectory();
+    i.tamanho = i.pasta ? 0 : f.size();
+    i.data = dataDos(f.getLastWrite());
+    std::string parte = f.name();
+    f.close();
+    respirar();
+    if (nivel == 0 && parte == "System Volume Information") continue;  // lixo do Windows
+    if (i.pasta) parte += '/';
+    i.nome = nome + parte;
+    if (!visita(i)) return false;
+    if (i.pasta) {
+      caminho += parte;
+      nome += parte;
+      bool ok = percorrer(caminho, nome, nivel + 1, visita);
+      caminho.resize(nc);
+      nome.resize(nn);
+      if (!ok) return false;
+    }
+  }
+  return false;
+}
+
+arquivos_zip::Percorrer percurso(const std::string &p) {
+  return [p](const arquivos_zip::Visita &v) {
+    std::string caminho = p == "/" ? p : p + "/", nome;
+    return percorrer(caminho, nome, 0, v);
+  };
+}
+
+// Mede a pasta; se não der para baixar, responde o motivo e retorna falso.
+bool planejarPasta(httpd_req_t *r, const std::string &p, arquivos_zip::Plano &plano) {
+  {
+    File d;
+    if (p == "/" || SD.exists(p.c_str())) d = SD.open(p.c_str());
+    if (!d || !d.isDirectory()) {
+      responder(r, "404 Not Found", "Pasta não encontrada.");
+      return false;
+    }
+  }
+  bool ok = arquivos_zip::planejar(percurso(p), plano);
+  if (plano.itens > arquivos_zip::MAX_ITENS)
+    responder(r, "413 Payload Too Large", "Pasta com mais de 4000 itens. Baixe as subpastas separadamente.");
+  else if (!ok)
+    responder(r, "500 Internal Server Error", "Não consegui ler a pasta (ou há pastas demais umas dentro das outras).");
+  else if (plano.total > 0xFFFFFFFFULL)
+    responder(r, "413 Payload Too Large", "Pasta com mais de 4 GB. Baixe as subpastas separadamente.");
+  else
+    return true;
+  return false;
+}
+
+esp_err_t medirPasta(httpd_req_t *r) {
+  std::string p;
+  if (!autorizado(r) || !lerCaminho(r, p)) return ESP_OK;
+  Uso uso;
+  arquivos_zip::Plano plano;
+  if (!temCartao(r) || !planejarPasta(r, p, plano)) return ESP_OK;
+  char b[64];
+  snprintf(b, sizeof(b), "{\"n\":%u,\"t\":%u}", (unsigned)plano.arquivos, (unsigned)plano.conteudo);
+  httpd_resp_set_type(r, "application/json");
+  return httpd_resp_sendstr(r, b);
+}
+
+esp_err_t baixarPasta(httpd_req_t *r) {
+  std::string p;
+  if (!autorizado(r) || !lerCaminho(r, p)) return ESP_OK;
+  Uso uso;
+  arquivos_zip::Plano plano;
+  if (!temCartao(r) || !planejarPasta(r, p, plano)) return ESP_OK;
+  std::unique_ptr<char[]> b(new (std::nothrow) char[BLOCO]);
+  if (!b) return responder(r, "500 Internal Server Error", "Memória insuficiente.");
+  int n = snprintf(b.get(), BLOCO,
+                   "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: %u\r\n"
+                   "Content-Disposition: attachment\r\nCache-Control: no-store\r\n\r\n",
+                   (unsigned)plano.total);
+  if (!enviarTudo(r, b.get(), n)) return ESP_FAIL;
+  std::string raiz = p == "/" ? p : p + "/";
+  bool ok = arquivos_zip::gerar(
+      percurso(p),
+      [&](const arquivos_zip::Item &i, const arquivos_zip::Saida &sai) {
+        File f = SD.open((raiz + i.nome).c_str());
+        if (!f) return false;
+        uint32_t falta = i.tamanho;
+        while (falta) {
+          size_t k = f.read((uint8_t *)b.get(), falta < BLOCO ? falta : BLOCO);
+          if (!aberto || k == 0 || !sai(b.get(), k)) return false;
+          falta -= k;
+          respirar();
+        }
+        return true;
+      },
+      [&](const char *d, size_t k) { return enviarTudo(r, d, k); });
+  return ok ? ESP_OK : ESP_FAIL;  // ESP_FAIL corta a conexão: o navegador acusa a falha
+}
+
 // O corpo do pedido é o próprio arquivo. Grava com outro nome e só troca no fim:
 // um envio interrompido não estraga o arquivo que já existia.
 esp_err_t receber(httpd_req_t *r) {
@@ -284,7 +402,7 @@ void cuidarDoCartao() {
 httpd_handle_t ligarServidor() {
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.task_priority = 1;
-  c.stack_size = 10240;
+  c.stack_size = 12288;  // o zip entra em pastas dentro de pastas
   c.core_id = 0;
   c.max_open_sockets = 4;
   c.lru_purge_enable = true;
@@ -300,6 +418,8 @@ httpd_handle_t ligarServidor() {
   rota("/", HTTP_GET, pagina);
   rota("/api/lista", HTTP_GET, listar);
   rota("/api/baixar", HTTP_GET, baixar);
+  rota("/api/medir", HTTP_GET, medirPasta);
+  rota("/api/zip", HTTP_GET, baixarPasta);
   rota("/api/enviar", HTTP_POST, receber);
   rota("/api/pasta", HTTP_POST, criarPasta);
   rota("/api/apagar", HTTP_POST, apagar);

@@ -14,11 +14,11 @@ button.v{background:var(--v);border-color:var(--v);color:#fff}button:disabled{op
 ul{list-style:none;margin:0;padding:0;background:var(--c);border:1px solid var(--b);border-radius:8px}
 li{display:flex;align-items:center;gap:10px;padding:6px 12px;border-top:1px solid var(--b)}li:first-child{border-top:0}
 li .n{flex:1;min-width:0;overflow-wrap:anywhere;text-align:left;color:var(--t)}li button.n{border:0;background:none;padding:6px 0;font-weight:600}
-.t{color:var(--s);font-size:14px;white-space:nowrap}li a.b{padding:8px 4px;color:var(--t)}.x{color:var(--p);padding:6px 8px;border:0;background:none}
+.t{color:var(--s);font-size:14px;white-space:nowrap}li a.b,.z{padding:8px 4px;color:var(--t)}.z{border:0;background:none;text-decoration:underline}.x{color:var(--p);padding:6px 8px;border:0;background:none}
 #msg{min-height:24px;margin:12px 0;color:var(--s)}#msg.e{color:var(--p)}progress{width:100%;accent-color:var(--v)}
 body.solta ul{outline:3px dashed var(--v)}</style></head><body><main>
 <h1>Cartão SD</h1><div id="barra"><button class="v" id="env">Enviar arquivos</button>
-<button id="nova">Nova pasta</button><button id="rec">Atualizar</button><input type="file" id="arq" multiple hidden></div>
+<button id="nova">Nova pasta</button><button id="tudo">Baixar esta pasta</button><button id="rec">Atualizar</button><input type="file" id="arq" multiple hidden></div>
 <p id="onde"></p><ul id="lista"></ul><p id="msg" role="status"></p><progress id="prog" max="1" value="0" hidden></progress></main><script>
 const $=i=>document.getElementById(i),H={'X-SD':'1'};let dir='/',itens=[],ocupado=false;
 const junta=n=>(dir=='/'?'':dir)+'/'+n,url=(r,p)=>'/api/'+r+'?p='+encodeURIComponent(p);
@@ -33,11 +33,14 @@ function desenha(){const o=$('onde');o.textContent='';let c='';const r=el('butto
 for(const p of dir.split('/').filter(Boolean)){c+='/'+p;const d=c,b=el('button','',p);b.onclick=()=>vai(d);o.append(' / ',b)}
 itens.sort((a,b)=>b.d-a.d||a.n.localeCompare(b.n,'pt-BR',{numeric:true}));const u=$('lista');u.textContent='';
 if(!itens.length)u.append(el('li','t','Pasta vazia'));
-for(const i of itens){const l=el('li'),p=junta(i.n);if(i.d){const b=el('button','n',i.n+'/');b.onclick=()=>vai(p);l.append(b)}
+for(const i of itens){const l=el('li'),p=junta(i.n);if(i.d){const b=el('button','n',i.n+'/');b.onclick=()=>vai(p);const z=el('button','z','Baixar');z.onclick=()=>zipa(p);l.append(b,z)}
 else{let n;if(i.v){n=el('a','n',i.n);n.href=url('baixar',p)+'&ver=1';n.target='_blank'}else n=el('span','n',i.n);
 const a=el('a','b','Baixar');a.href=url('baixar',p);a.download=i.n;l.append(n,el('span','t',tam(i.t)),a)}
 const x=el('button','x','Apagar');x.onclick=()=>apaga(i,p);l.append(x);u.append(l)}}
 async function vai(d){diz('Abrindo...');if(await abre(d))diz('')}
+async function zipa(p){diz('Medindo a pasta...');try{const m=await(await pede(url('medir',p))).json();
+if(!m.n)return diz('Não há arquivos nesta pasta.');const a=el('a');a.href=url('zip',p);a.download=(p=='/'?'Cartão SD':p.split('/').pop())+'.zip';
+document.body.append(a);a.click();a.remove();diz('Baixando '+m.n+(m.n==1?' arquivo':' arquivos')+' em um .zip ('+tam(m.t)+'). Espere terminar antes de usar esta página de novo.')}catch(e){diz(e.message,1)}}
 async function apaga(i,p){if(!confirm('Apagar "'+i.n+'"? Não dá para desfazer.'))return;
 try{await pede(url('apagar',p),{method:'POST',headers:H});await abre(dir);diz('Apagado: '+i.n)}catch(e){diz(e.message,1)}}
 const manda=(f,p)=>new Promise((ok,nao)=>{const x=new XMLHttpRequest;x.open('POST',url('enviar',p));x.setRequestHeader('X-SD','1');
@@ -49,7 +52,7 @@ if(j&&j.d)throw Error('Já existe uma pasta chamada '+f.name);if(j&&!confirm('Su
 diz('Enviando '+f.name+' ('+tam(f.size)+')');$('prog').value=0;await manda(f,junta(f.name));k++}
 await abre(dir);diz(k==1?'1 arquivo enviado':k+' arquivos enviados')}catch(e){await abre(dir);diz(e.message,1)}
 $('prog').hidden=true;trava(false)}
-$('env').onclick=()=>$('arq').click();$('arq').onchange=async e=>{await envia([...e.target.files]);e.target.value=''};$('rec').onclick=()=>vai(dir);
+$('env').onclick=()=>$('arq').click();$('arq').onchange=async e=>{await envia([...e.target.files]);e.target.value=''};$('rec').onclick=()=>vai(dir);$('tudo').onclick=()=>zipa(dir);
 $('nova').onclick=async()=>{const n=prompt('Nome da pasta:');if(!n||!n.trim())return;
 try{await pede(url('pasta',junta(n.trim())),{method:'POST',headers:H});await abre(dir);diz('Pasta criada')}catch(e){diz(e.message,1)}};
 addEventListener('dragover',e=>{e.preventDefault();document.body.className='solta'});
