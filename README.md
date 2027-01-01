@@ -34,5 +34,9 @@ Depois disso, o cabo só é necessário para alimentar a placa.
   O firmware não é assinado: quem puder alterar o repositório controla a placa.
   Ative a verificação em duas etapas no GitHub.
 
+Se a tela ficar apagada, branca ou espelhada, dê um toque curto no botão BOOT: a
+placa troca o tipo de painel e reinicia. A senha da rede `CYD-Config` também sai
+pelo cabo (115200 baud).
+
 Para trocar de Wi-Fi, segure o botão BOOT por 3 segundos com a placa ligada.
 Nunca coloque senhas neste repositório.
