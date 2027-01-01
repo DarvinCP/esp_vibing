@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 
+#include "arquivos_sd.h"
 #include "menu_jogos.h"
 #include "sistema.h"
 #include "tela.h"
@@ -11,7 +12,8 @@ namespace {
 
 constexpr int PINO_LUZ = 34;  // sensor de luz (LDR) da própria placa
 constexpr int BOTAO_Y = 142, BOTAO_A = 32;
-constexpr int JOGOS_X = 12, JOGOS_L = 180;
+constexpr int JOGOS_X = 12, JOGOS_L = 80;
+constexpr int ARQUIVOS_X = 100, ARQUIVOS_L = 100;
 constexpr int VERIFICAR_X = 208, VERIFICAR_L = 100;
 
 // Cores em RGB888
@@ -22,6 +24,7 @@ JsonDocument config;
 uint32_t configVista = 0;
 String desenhado;  // evita redesenhar quando nada mudou
 bool jogando = false;
+bool emArquivos = false;
 
 void escrever(const String &s, int x, int y, uint32_t cor, uint32_t fundo) {
   tela.setTextColor(cor, fundo);
@@ -64,7 +67,9 @@ void telaPrincipal(const sistema::Estado &e, int luz, bool alerta) {
            12, 200, FRACO, FUNDO);
   escrever(e.mensagem, 12, 220, FRACO, FUNDO);
   tela.fillRoundRect(JOGOS_X, BOTAO_Y, JOGOS_L, BOTAO_A, 6, FAIXA);
-  escrever("Jogos", JOGOS_X + 70, BOTAO_Y + 8, TEXTO, FAIXA);
+  escrever("Jogos", JOGOS_X + 20, BOTAO_Y + 8, TEXTO, FAIXA);
+  tela.fillRoundRect(ARQUIVOS_X, BOTAO_Y, ARQUIVOS_L, BOTAO_A, 6, FAIXA);
+  escrever("Arquivos", ARQUIVOS_X + 18, BOTAO_Y + 8, TEXTO, FAIXA);
   tela.fillRoundRect(VERIFICAR_X, BOTAO_Y, VERIFICAR_L, BOTAO_A, 6, FAIXA);
   escrever("Verificar", VERIFICAR_X + 14, BOTAO_Y + 8, TEXTO, FAIXA);
 }
@@ -116,12 +121,24 @@ void app::atualizar() {
       menu_jogos::redesenhar();
     }
     jogando = menu_jogos::atualizar(toque, contato, x, y);
+  } else if (emArquivos && !telaDoSistema) {
+    if (desenhado.length()) {
+      desenhado = "";
+      arquivos_sd::redesenhar();
+    }
+    emArquivos = arquivos_sd::atualizar(toque, x, y);
   } else if (toque && !telaDoSistema) {
     if (noBotao(x, y, VERIFICAR_X, VERIFICAR_L)) sistema::verificarAgora();
     if (noBotao(x, y, JOGOS_X, JOGOS_L)) {
       jogando = true;
       desenhado = "";
       menu_jogos::abrir();
+      return;
+    }
+    if (noBotao(x, y, ARQUIVOS_X, ARQUIVOS_L)) {
+      emArquivos = true;
+      desenhado = "";
+      arquivos_sd::abrir();
       return;
     }
   }
@@ -135,7 +152,7 @@ void app::atualizar() {
     tela.setBrightness(constrain(config["brilho"] | 180, 10, 255));
   }
 
-  if (jogando && !telaDoSistema) return;
+  if ((jogando || emArquivos) && !telaDoSistema) return;
 
   // Atualiza a leitura a cada 2 s para a tela não piscar.
   static uint32_t ultimaLuz = 0;

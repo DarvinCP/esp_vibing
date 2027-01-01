@@ -23,6 +23,13 @@ minutos para entregar o arquivo novo, por causa do cache.
 
 Depois disso, o cabo só é necessário para alimentar a placa.
 
+## Arquivos do cartão SD
+
+Toque em **Arquivos** na tela e abra no navegador, na mesma rede Wi-Fi, o endereço
+mostrado. Entre com o usuário e a senha da tela (a senha muda quando a placa
+reinicia). Dá para baixar, enviar e apagar arquivos e criar pastas. O cartão
+precisa estar em FAT32. O acesso usa HTTP, sem criptografia, e desliga ao sair da tela.
+
 ## Proteções
 
 - **Rollback:** um firmware novo precisa manter o app rodando, conectar ao Wi-Fi

@@ -1,0 +1,414 @@
+#include "arquivos_sd.h"
+
+#include <Arduino.h>
+#include <SD.h>
+#include <SPI.h>
+#include <esp_http_server.h>
+#include <mbedtls/base64.h>
+
+#include <memory>
+#include <new>
+
+#include "arquivos_pagina.h"
+#include "arquivos_util.h"
+#include "sistema.h"
+#include "tela.h"
+
+using namespace arquivos_util;
+
+namespace {
+
+// Cartão no segundo SPI (VSPI); a tela usa o outro.
+constexpr int SD_CLK = 18, SD_MISO = 19, SD_MOSI = 23, SD_CS = 5;
+constexpr size_t BLOCO = 4096;
+
+constexpr uint32_t FUNDO = 0x10161DU, FAIXA = 0x1F6F54U, TEXTO = 0xF2F4F5U;
+constexpr uint32_t FRACO = 0x9AA7B0U, CINZA = 0x2A353FU;
+constexpr int VOLTAR_X = 20, VOLTAR_L = 280, VOLTAR_Y = 196, VOLTAR_A = 36;
+
+enum Situacao { SEM_WIFI, ABRINDO, SEM_CARTAO, PRONTO, ERRO };
+
+volatile bool aberto = false;      // a tela quer o servidor ligado
+volatile bool tarefaViva = false;
+volatile Situacao situacao = ABRINDO;
+volatile uint32_t tamanhoMB = 0;
+volatile bool montado = false;     // só muda com `cartao` em mãos
+SemaphoreHandle_t cartao = nullptr;
+char senha[12] = "";               // sorteada a cada vez que a placa liga
+char autorizacao[48] = "";         // cabeçalho que o navegador deve mandar
+String desenhado;
+
+// --- Respostas HTTP -------------------------------------------------------
+
+esp_err_t responder(httpd_req_t *r, const char *status, const char *texto) {
+  httpd_resp_set_status(r, status);
+  httpd_resp_set_type(r, "text/plain; charset=utf-8");
+  return httpd_resp_sendstr(r, texto);
+}
+
+// Erro com corpo ainda por ler: fecha a conexão em vez de receber o resto.
+esp_err_t recusar(httpd_req_t *r, const char *status, const char *texto) {
+  responder(r, status, texto);
+  return r->content_len ? ESP_FAIL : ESP_OK;
+}
+
+bool autorizado(httpd_req_t *r) {
+  char h[64];
+  if (httpd_req_get_hdr_value_str(r, "Authorization", h, sizeof(h)) == ESP_OK &&
+      !strcmp(h, autorizacao))
+    return true;
+  vTaskDelay(pdMS_TO_TICKS(300));  // atrasa quem tenta adivinhar a senha
+  httpd_resp_set_hdr(r, "WWW-Authenticate", "Basic realm=\"Cartao SD\"");
+  recusar(r, "401 Unauthorized", "Informe o usuário e a senha mostrados na tela da placa.");
+  return false;
+}
+
+// Outro site aberto no navegador não consegue mandar este cabeçalho.
+bool pedidoDaPagina(httpd_req_t *r) {
+  if (httpd_req_get_hdr_value_len(r, "X-SD")) return true;
+  recusar(r, "403 Forbidden", "Pedido recusado.");
+  return false;
+}
+
+bool lerCaminho(httpd_req_t *r, std::string &p, bool *ver = nullptr) {
+  char q[520], v[520];
+  if (httpd_req_get_url_query_str(r, q, sizeof(q)) == ESP_OK &&
+      httpd_query_key_value(q, "p", v, sizeof(v)) == ESP_OK) {
+    p = decodificar(v);
+    if (ver) *ver = httpd_query_key_value(q, "ver", v, sizeof(v)) == ESP_OK;
+    if (caminhoValido(p)) return true;
+  }
+  recusar(r, "400 Bad Request", "Nome inválido ou longo demais.");
+  return false;
+}
+
+// Segura o cartão durante um pedido, para ninguém desmontá-lo no meio.
+struct Uso {
+  Uso() { xSemaphoreTake(cartao, portMAX_DELAY); }
+  ~Uso() { xSemaphoreGive(cartao); }
+};
+
+bool temCartao(httpd_req_t *r) {
+  if (montado) return true;
+  recusar(r, "503 Service Unavailable", "Cartão não encontrado. Confira o encaixe e o formato (FAT32).");
+  return false;
+}
+
+// Dá vez às outras tarefas durante cópias longas (evita o watchdog).
+void respirar() {
+  static uint8_t n = 0;
+  if (++n % 8 == 0) vTaskDelay(1);
+}
+
+// --- Pedidos --------------------------------------------------------------
+
+esp_err_t pagina(httpd_req_t *r) {
+  if (!autorizado(r)) return ESP_OK;
+  httpd_resp_set_type(r, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(r, "X-Frame-Options", "DENY");
+  return httpd_resp_send(r, PAGINA, sizeof(PAGINA) - 1);
+}
+
+esp_err_t listar(httpd_req_t *r) {
+  std::string p;
+  if (!autorizado(r) || !lerCaminho(r, p)) return ESP_OK;
+  Uso uso;
+  if (!temCartao(r)) return ESP_OK;
+  File d = SD.open(p.c_str());
+  if (!d || !d.isDirectory()) return responder(r, "404 Not Found", "Pasta não encontrada.");
+  httpd_resp_set_type(r, "application/json");
+  httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+  std::string s = "[";
+  bool primeiro = true;
+  while (aberto) {
+    File f = d.openNextFile();
+    if (!f) break;
+    bool pasta = f.isDirectory();
+    if (!primeiro) s += ',';
+    primeiro = false;
+    s += "{\"n\":" + json(f.name()) + ",\"d\":" + (pasta ? "1" : "0") + ",\"v\":" +
+         (!pasta && tipoVisivel(f.name()) ? "1" : "0") + ",\"t\":" +
+         String((uint32_t)(pasta ? 0 : f.size())).c_str() + "}";
+    if (s.size() > 1000) {
+      if (httpd_resp_send_chunk(r, s.data(), s.size()) != ESP_OK) return ESP_FAIL;
+      s.clear();
+    }
+    respirar();
+  }
+  s += "]";
+  if (httpd_resp_send_chunk(r, s.data(), s.size()) != ESP_OK) return ESP_FAIL;
+  return httpd_resp_send_chunk(r, nullptr, 0);
+}
+
+bool enviarTudo(httpd_req_t *r, const char *d, size_t n) {
+  while (n) {
+    int k = httpd_send(r, d, n);
+    if (k <= 0) return false;
+    d += k;
+    n -= k;
+  }
+  return true;
+}
+
+esp_err_t baixar(httpd_req_t *r) {
+  std::string p;
+  bool ver = false;
+  if (!autorizado(r) || !lerCaminho(r, p, &ver)) return ESP_OK;
+  Uso uso;
+  if (!temCartao(r)) return ESP_OK;
+  File f = SD.open(p.c_str());
+  if (!f || f.isDirectory()) return responder(r, "404 Not Found", "Arquivo não encontrado.");
+  std::unique_ptr<char[]> b(new (std::nothrow) char[BLOCO]);
+  if (!b) return responder(r, "500 Internal Server Error", "Memória insuficiente.");
+
+  // Cabeçalho à mão: assim o navegador sabe o tamanho e mostra o progresso.
+  const char *tipo = ver ? tipoVisivel(p) : nullptr;
+  size_t falta = f.size();
+  int n = snprintf(b.get(), BLOCO,
+                   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %u\r\n"
+                   "Content-Disposition: %s\r\nX-Content-Type-Options: nosniff\r\n"
+                   "Cache-Control: no-store\r\n\r\n",
+                   tipo ? tipo : "application/octet-stream", (unsigned)falta,
+                   tipo ? "inline" : "attachment");
+  if (!enviarTudo(r, b.get(), n)) return ESP_FAIL;
+  while (falta) {
+    size_t k = f.read((uint8_t *)b.get(), falta < BLOCO ? falta : BLOCO);
+    if (!aberto || k == 0 || !enviarTudo(r, b.get(), k)) return ESP_FAIL;
+    falta -= k;
+    respirar();
+  }
+  return ESP_OK;
+}
+
+// O corpo do pedido é o próprio arquivo. Grava com outro nome e só troca no fim:
+// um envio interrompido não estraga o arquivo que já existia.
+esp_err_t receber(httpd_req_t *r) {
+  std::string p;
+  if (!autorizado(r) || !pedidoDaPagina(r) || !lerCaminho(r, p))
+    return r->content_len ? ESP_FAIL : ESP_OK;
+  Uso uso;
+  if (!temCartao(r)) return ESP_FAIL;
+  {
+    File atual;
+    if (SD.exists(p.c_str())) atual = SD.open(p.c_str());
+    if (p == "/" || (atual && atual.isDirectory()))
+      return recusar(r, "409 Conflict", "Já existe uma pasta com esse nome.");
+  }
+  std::string parcial = p + ".parcial";
+  std::unique_ptr<char[]> b(new (std::nothrow) char[BLOCO]);
+  if (!b) return recusar(r, "500 Internal Server Error", "Memória insuficiente.");
+  File f = SD.open(parcial.c_str(), FILE_WRITE);
+  if (!f) return recusar(r, "500 Internal Server Error", "Não consegui criar o arquivo no cartão.");
+
+  const char *erro = nullptr;
+  size_t falta = r->content_len, cheio = 0;
+  int esperas = 0;
+  while (falta && !erro) {
+    size_t quer = BLOCO - cheio;
+    int n = httpd_req_recv(r, b.get() + cheio, falta < quer ? falta : quer);
+    if (!aberto) {
+      erro = "A tela \"Arquivos\" foi fechada na placa.";
+    } else if (n == HTTPD_SOCK_ERR_TIMEOUT && ++esperas < 4) {
+      continue;
+    } else if (n <= 0) {
+      erro = "A conexão caiu durante o envio.";
+    } else {
+      esperas = 0;
+      falta -= n;
+      cheio += n;
+      if (cheio == BLOCO || !falta) {  // blocos cheios: o cartão grava mais rápido
+        if (f.write((uint8_t *)b.get(), cheio) != cheio) erro = "Falha ao gravar. O cartão pode estar cheio.";
+        cheio = 0;
+      }
+      respirar();
+    }
+  }
+  f.close();
+  if (!erro) {  // o fechamento também grava: confere o tamanho final
+    File g = SD.open(parcial.c_str());
+    if (!g || g.size() != r->content_len) erro = "Falha ao gravar. O cartão pode estar cheio.";
+  }
+  if (erro) {
+    SD.remove(parcial.c_str());
+    responder(r, "500 Internal Server Error", erro);
+    return ESP_FAIL;
+  }
+  if (SD.exists(p.c_str())) SD.remove(p.c_str());
+  if (!SD.rename(parcial.c_str(), p.c_str()))
+    return responder(r, "500 Internal Server Error", "Gravei, mas não consegui dar o nome final (ficou .parcial).");
+  return responder(r, "200 OK", "ok");
+}
+
+esp_err_t criarPasta(httpd_req_t *r) {
+  std::string p;
+  if (!autorizado(r) || !pedidoDaPagina(r) || !lerCaminho(r, p)) return ESP_OK;
+  Uso uso;
+  if (!temCartao(r)) return ESP_OK;
+  if (SD.exists(p.c_str())) return responder(r, "409 Conflict", "Esse nome já existe.");
+  if (!SD.mkdir(p.c_str())) return responder(r, "500 Internal Server Error", "Não consegui criar a pasta.");
+  return responder(r, "200 OK", "ok");
+}
+
+esp_err_t apagar(httpd_req_t *r) {
+  std::string p;
+  if (!autorizado(r) || !pedidoDaPagina(r) || !lerCaminho(r, p)) return ESP_OK;
+  Uso uso;
+  if (!temCartao(r)) return ESP_OK;
+  if (p == "/" || !SD.exists(p.c_str())) return responder(r, "404 Not Found", "Não encontrado.");
+  bool pasta;
+  {
+    File f = SD.open(p.c_str());
+    pasta = f && f.isDirectory();
+  }
+  if (pasta ? SD.rmdir(p.c_str()) : SD.remove(p.c_str())) return responder(r, "200 OK", "ok");
+  return responder(r, "500 Internal Server Error",
+                   pasta ? "Só dá para apagar uma pasta vazia." : "Não consegui apagar.");
+}
+
+// --- Cartão e servidor ----------------------------------------------------
+
+void cuidarDoCartao() {
+  if (xSemaphoreTake(cartao, 0) != pdTRUE) return;  // em uso: está funcionando
+  static uint8_t setor[512];
+  if (montado && !SD.readRAW(setor, 0)) montado = false;  // foi retirado
+  if (!montado) {
+    SD.end();
+    montado = SD.begin(SD_CS, SPI, 16000000, "/sd", 4) || SD.begin(SD_CS, SPI, 4000000, "/sd", 4);
+    if (montado) tamanhoMB = SD.cardSize() / (1024 * 1024);
+  }
+  situacao = montado ? PRONTO : SEM_CARTAO;
+  xSemaphoreGive(cartao);
+}
+
+httpd_handle_t ligarServidor() {
+  httpd_config_t c = HTTPD_DEFAULT_CONFIG();
+  c.task_priority = 1;
+  c.stack_size = 10240;
+  c.core_id = 0;
+  c.max_open_sockets = 4;
+  c.lru_purge_enable = true;
+  httpd_handle_t h = nullptr;
+  if (httpd_start(&h, &c) != ESP_OK) return nullptr;
+  auto rota = [&](const char *uri, httpd_method_t m, esp_err_t (*f)(httpd_req_t *)) {
+    httpd_uri_t u = {};
+    u.uri = uri;
+    u.method = m;
+    u.handler = f;
+    httpd_register_uri_handler(h, &u);
+  };
+  rota("/", HTTP_GET, pagina);
+  rota("/api/lista", HTTP_GET, listar);
+  rota("/api/baixar", HTTP_GET, baixar);
+  rota("/api/enviar", HTTP_POST, receber);
+  rota("/api/pasta", HTTP_POST, criarPasta);
+  rota("/api/apagar", HTTP_POST, apagar);
+  return h;
+}
+
+// Existe só enquanto a tela está aberta; ao sair, devolve a memória aos jogos.
+void tarefa(void *) {
+  httpd_handle_t servidor = nullptr;
+  SPI.begin(SD_CLK, SD_MISO, SD_MOSI, SD_CS);
+  while (aberto) {
+    if (!servidor && sistema::estado().wifi) servidor = ligarServidor();
+    if (!sistema::estado().wifi) situacao = SEM_WIFI;
+    else if (!servidor) situacao = ERRO;
+    else cuidarDoCartao();
+    for (int i = 0; i < 30 && aberto; i++) vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (servidor) httpd_stop(servidor);  // espera o pedido em andamento terminar
+  if (montado) SD.end();
+  montado = false;
+  tarefaViva = false;
+  vTaskDelete(nullptr);
+}
+
+void prepararSenha() {
+  if (senha[0]) return;
+  snprintf(senha, sizeof(senha), "%08u", (unsigned)(esp_random() % 100000000));
+  char par[24];
+  int n = snprintf(par, sizeof(par), "sd:%s", senha);
+  strcpy(autorizacao, "Basic ");
+  size_t fim = 0;
+  mbedtls_base64_encode((unsigned char *)autorizacao + 6, sizeof(autorizacao) - 6, &fim,
+                        (const unsigned char *)par, n);
+}
+
+// --- Tela -----------------------------------------------------------------
+
+void escrever(const String &s, int x, int y, uint32_t cor) {
+  tela.setTextColor(cor, FUNDO);
+  tela.drawString(s, x, y);
+}
+
+void desenhar(Situacao s, const String &ip) {
+  tela.startWrite();
+  tela.fillScreen(FUNDO);
+  tela.fillRect(0, 0, 320, 36, FAIXA);
+  tela.setTextColor(TEXTO, FAIXA);
+  tela.drawString("Arquivos do cartão", 12, 10);
+  if (s == SEM_WIFI) {
+    escrever("Sem Wi-Fi. Aguardando a conexão.", 12, 60, TEXTO);
+  } else if (s == ERRO) {
+    escrever("Não consegui ligar o servidor.", 12, 60, TEXTO);
+    escrever("Reinicie a placa e tente de novo.", 12, 84, FRACO);
+  } else {
+    escrever("No navegador, na mesma rede, abra:", 12, 46, FRACO);
+    escrever("http://" + ip, 28, 68, TEXTO);
+    escrever("Usuário: sd", 12, 98, TEXTO);
+    escrever("Senha: " + String(senha), 12, 120, TEXTO);
+    if (s == PRONTO) {
+      escrever("Cartão pronto: " + String(tamanhoMB / 1024.0f, 1) + " GB", 12, 150, FRACO);
+    } else if (s == SEM_CARTAO) {
+      escrever("Cartão não encontrado.", 12, 148, TEXTO);
+      escrever("Confira o encaixe. Use FAT32.", 12, 170, FRACO);
+    } else {
+      escrever("Procurando o cartão...", 12, 150, FRACO);
+    }
+  }
+  tela.fillRoundRect(VOLTAR_X, VOLTAR_Y, VOLTAR_L, VOLTAR_A, 6, CINZA);
+  tela.setTextColor(TEXTO, CINZA);
+  const char *v = "Voltar e desligar o acesso";
+  tela.drawString(v, VOLTAR_X + (VOLTAR_L - tela.textWidth(v)) / 2, VOLTAR_Y + 10);
+  tela.endWrite();
+}
+
+}  // namespace
+
+void arquivos_sd::abrir() {
+  if (!cartao) cartao = xSemaphoreCreateMutex();
+  prepararSenha();
+  situacao = ABRINDO;
+  aberto = true;
+  desenhado = "";
+}
+
+void arquivos_sd::redesenhar() { desenhado = ""; }
+
+bool arquivos_sd::atualizar(bool toque, int32_t x, int32_t y) {
+  if (toque && x >= VOLTAR_X && x < VOLTAR_X + VOLTAR_L && y >= VOLTAR_Y &&
+      y < VOLTAR_Y + VOLTAR_A) {
+    aberto = false;
+    return false;
+  }
+  // Se a tarefa anterior ainda está desligando, tenta de novo na próxima volta.
+  static uint32_t ultima = 0;
+  if (millis() - ultima < 200 && desenhado.length()) return true;
+  ultima = millis();
+  if (!tarefaViva) {
+    tarefaViva = true;
+    if (xTaskCreatePinnedToCore(tarefa, "arquivos", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
+      tarefaViva = false;
+      situacao = ERRO;
+    }
+  }
+  Situacao s = situacao;
+  String ip = sistema::estado().ip;
+  String chave = String((int)s) + "|" + ip + "|" + tamanhoMB;
+  if (chave != desenhado) {
+    desenhado = chave;
+    desenhar(s, ip);
+  }
+  return true;
+}
