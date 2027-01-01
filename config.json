@@ -1,0 +1,14 @@
+{
+  "titulo": "Painel CYD",
+  "linhas": [
+    "Olá, Darvin!",
+    "Edite o config.json no GitHub",
+    "para mudar estes textos."
+  ],
+  "brilho": 180,
+  "luz": {
+    "mostrar": true,
+    "alerta_acima_de": 3500,
+    "mensagem": "Leitura do sensor alta"
+  }
+}

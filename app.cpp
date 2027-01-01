@@ -1,0 +1,114 @@
+// APP: o que aparece na tela e as verificações. É este arquivo que muda no dia a dia.
+#include "app.h"
+
+#include <Arduino.h>
+
+#include "sistema.h"
+#include "tela.h"
+
+namespace {
+
+constexpr int PINO_LUZ = 34;  // sensor de luz (LDR) da própria placa
+constexpr int BOTAO_X = 212, BOTAO_Y = 164, BOTAO_L = 100, BOTAO_A = 30;
+
+// Cores em RGB888
+constexpr uint32_t FUNDO = 0x10161DU, FAIXA = 0x1F6F54U, TEXTO = 0xF2F4F5U;
+constexpr uint32_t FRACO = 0x9AA7B0U, ALERTA = 0xB3261EU;
+
+JsonDocument config;
+uint32_t configVista = 0;
+String desenhado;  // evita redesenhar quando nada mudou
+
+void escrever(const String &s, int x, int y, uint32_t cor, uint32_t fundo) {
+  tela.setTextColor(cor, fundo);
+  tela.drawString(s, x, y);
+}
+
+void telaPortal(const sistema::Estado &e) {
+  tela.fillScreen(FUNDO);
+  escrever("Configurar o Wi-Fi", 12, 16, TEXTO, FUNDO);
+  escrever("1. No celular, conecte na rede:", 12, 56, FRACO, FUNDO);
+  escrever(e.portalRede, 28, 78, TEXTO, FUNDO);
+  escrever("2. Use a senha:", 12, 108, FRACO, FUNDO);
+  escrever(e.portalSenha, 28, 130, TEXTO, FUNDO);
+  escrever("3. Abra 192.168.4.1 e escolha", 12, 160, FRACO, FUNDO);
+  escrever("a sua rede.", 28, 182, FRACO, FUNDO);
+}
+
+void telaAtualizando(const sistema::Estado &e) {
+  tela.fillScreen(FUNDO);
+  escrever("Atualizando o firmware", 12, 80, TEXTO, FUNDO);
+  tela.drawRect(12, 112, 296, 20, FRACO);
+  tela.fillRect(14, 114, 292 * e.progresso / 100, 16, FAIXA);
+  escrever("Não desligue a placa", 12, 146, FRACO, FUNDO);
+}
+
+void telaPrincipal(const sistema::Estado &e, int luz, bool alerta) {
+  tela.fillScreen(FUNDO);
+  tela.fillRect(0, 0, 320, 36, alerta ? ALERTA : FAIXA);
+  escrever(alerta ? (config["luz"]["mensagem"] | "Alerta") : (config["titulo"] | "CYD"),
+           12, 10, TEXTO, alerta ? ALERTA : FAIXA);
+  int y = 50;
+  for (JsonVariant linha : config["linhas"].as<JsonArray>()) {
+    if (y > 140) break;
+    escrever(linha | "", 12, y, TEXTO, FUNDO);
+    y += 24;
+  }
+  if (config["luz"]["mostrar"] | false)
+    escrever("Sensor de luz: " + String(luz), 12, 172, FRACO, FUNDO);
+  escrever("v" + String(sistema::versao()) + "  " + (e.wifi ? e.ip : "sem Wi-Fi"),
+           12, 200, FRACO, FUNDO);
+  escrever(e.mensagem, 12, 220, FRACO, FUNDO);
+  tela.fillRoundRect(BOTAO_X, BOTAO_Y, BOTAO_L, BOTAO_A, 6, FAIXA);
+  escrever("Verificar", BOTAO_X + 14, BOTAO_Y + 7, TEXTO, FAIXA);
+}
+
+bool tocouBotao() {
+  static bool antes = false;
+  int32_t x, y;
+  bool agora = tela.getTouch(&x, &y);
+  bool novo = agora && !antes;
+  antes = agora;
+  return novo && x >= BOTAO_X && x < BOTAO_X + BOTAO_L && y >= BOTAO_Y &&
+         y < BOTAO_Y + BOTAO_A;
+}
+
+}  // namespace
+
+void app::iniciar() {
+  tela.setFont(&fonts::efontJA_16);
+}
+
+void app::atualizar() {
+  static uint32_t ultimo = 0;
+  if (tocouBotao()) sistema::verificarAgora();
+  if (millis() - ultimo < 200) return;
+  ultimo = millis();
+
+  uint32_t v = sistema::versaoConfig();
+  if (v != configVista && sistema::lerConfig(config)) {
+    configVista = v;
+    tela.setBrightness(constrain(config["brilho"] | 180, 10, 255));
+  }
+
+  sistema::Estado e = sistema::estado();
+  // Atualiza a leitura a cada 2 s para a tela não piscar.
+  static uint32_t ultimaLuz = 0;
+  static int luz = 0;
+  if (!ultimaLuz || millis() - ultimaLuz > 2000) {
+    luz = analogRead(PINO_LUZ) / 50 * 50;
+    ultimaLuz = millis();
+  }
+  bool alerta = luz > (config["luz"]["alerta_acima_de"] | 99999);
+
+  String chave = String(v) + "|" + luz + "|" + e.wifi + "|" + e.ip + "|" + e.mensagem +
+                 "|" + e.atualizando + "|" + e.progresso + "|" + e.portalRede;
+  if (chave == desenhado) return;
+  desenhado = chave;
+
+  tela.startWrite();
+  if (e.portalRede[0]) telaPortal(e);
+  else if (e.atualizando) telaAtualizando(e);
+  else telaPrincipal(e, luz, alerta);
+  tela.endWrite();
+}
