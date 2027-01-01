@@ -3,13 +3,16 @@
 
 #include <Arduino.h>
 
+#include "jogo_velha.h"
 #include "sistema.h"
 #include "tela.h"
 
 namespace {
 
 constexpr int PINO_LUZ = 34;  // sensor de luz (LDR) da própria placa
-constexpr int BOTAO_X = 212, BOTAO_Y = 164, BOTAO_L = 100, BOTAO_A = 30;
+constexpr int BOTAO_Y = 142, BOTAO_A = 32;
+constexpr int JOGO_X = 12, JOGO_L = 180;
+constexpr int VERIFICAR_X = 208, VERIFICAR_L = 100;
 
 // Cores em RGB888
 constexpr uint32_t FUNDO = 0x10161DU, FAIXA = 0x1F6F54U, TEXTO = 0xF2F4F5U;
@@ -18,6 +21,7 @@ constexpr uint32_t FRACO = 0x9AA7B0U, ALERTA = 0xB3261EU;
 JsonDocument config;
 uint32_t configVista = 0;
 String desenhado;  // evita redesenhar quando nada mudou
+bool jogando = false;
 
 void escrever(const String &s, int x, int y, uint32_t cor, uint32_t fundo) {
   tela.setTextColor(cor, fundo);
@@ -55,22 +59,33 @@ void telaPrincipal(const sistema::Estado &e, int luz, bool alerta) {
     y += 24;
   }
   if (config["luz"]["mostrar"] | false)
-    escrever("Sensor de luz: " + String(luz), 12, 172, FRACO, FUNDO);
+    escrever("Sensor de luz: " + String(luz), 12, 180, FRACO, FUNDO);
   escrever("v" + String(sistema::versao()) + "  " + (e.wifi ? e.ip : "sem Wi-Fi"),
            12, 200, FRACO, FUNDO);
   escrever(e.mensagem, 12, 220, FRACO, FUNDO);
-  tela.fillRoundRect(BOTAO_X, BOTAO_Y, BOTAO_L, BOTAO_A, 6, FAIXA);
-  escrever("Verificar", BOTAO_X + 14, BOTAO_Y + 7, TEXTO, FAIXA);
+  tela.fillRoundRect(JOGO_X, BOTAO_Y, JOGO_L, BOTAO_A, 6, FAIXA);
+  escrever("Jogo da velha", JOGO_X + 38, BOTAO_Y + 8, TEXTO, FAIXA);
+  tela.fillRoundRect(VERIFICAR_X, BOTAO_Y, VERIFICAR_L, BOTAO_A, 6, FAIXA);
+  escrever("Verificar", VERIFICAR_X + 14, BOTAO_Y + 8, TEXTO, FAIXA);
 }
 
-bool tocouBotao() {
-  static bool antes = false;
-  int32_t x, y;
-  bool agora = tela.getTouch(&x, &y);
-  bool novo = agora && !antes;
-  antes = agora;
-  return novo && x >= BOTAO_X && x < BOTAO_X + BOTAO_L && y >= BOTAO_Y &&
-         y < BOTAO_Y + BOTAO_A;
+// Verdadeiro só no início de cada toque. Exige 60 ms sem contato antes de aceitar
+// outro: a tela resistiva pode falhar por um instante com o dedo ainda apoiado.
+bool novoToque(int32_t &x, int32_t &y) {
+  static bool apoiado = false;
+  static uint32_t visto = 0;
+  if (tela.getTouch(&x, &y)) {
+    visto = millis();
+    bool novo = !apoiado;
+    apoiado = true;
+    return novo;
+  }
+  if (apoiado && millis() - visto > 60) apoiado = false;
+  return false;
+}
+
+bool noBotao(int32_t x, int32_t y, int bx, int bl) {
+  return x >= bx && x < bx + bl && y >= BOTAO_Y && y < BOTAO_Y + BOTAO_A;
 }
 
 }  // namespace
@@ -81,7 +96,28 @@ void app::iniciar() {
 
 void app::atualizar() {
   static uint32_t ultimo = 0;
-  if (tocouBotao()) sistema::verificarAgora();
+  int32_t x = 0, y = 0;
+  bool toque = novoToque(x, y);
+
+  sistema::Estado e = sistema::estado();
+  // As telas do sistema têm prioridade sobre o jogo.
+  bool telaDoSistema = e.portalRede[0] || e.atualizando;
+  if (jogando && !telaDoSistema) {
+    if (desenhado.length()) {  // voltou de uma tela do sistema
+      desenhado = "";
+      jogo_velha::redesenhar();
+    }
+    jogando = jogo_velha::atualizar(toque, x, y);
+  } else if (toque && !telaDoSistema) {
+    if (noBotao(x, y, VERIFICAR_X, VERIFICAR_L)) sistema::verificarAgora();
+    if (noBotao(x, y, JOGO_X, JOGO_L)) {
+      jogando = true;
+      desenhado = "";
+      jogo_velha::abrir();
+      return;
+    }
+  }
+
   if (millis() - ultimo < 200) return;
   ultimo = millis();
 
@@ -91,7 +127,8 @@ void app::atualizar() {
     tela.setBrightness(constrain(config["brilho"] | 180, 10, 255));
   }
 
-  sistema::Estado e = sistema::estado();
+  if (jogando && !telaDoSistema) return;
+
   // Atualiza a leitura a cada 2 s para a tela não piscar.
   static uint32_t ultimaLuz = 0;
   static int luz = 0;
