@@ -33,6 +33,10 @@ const String BASE_CONFIG =
     String("https://raw.githubusercontent.com/") + FW_REPO + "/main/config.json";
 const String BASE_DIST =
     String("https://raw.githubusercontent.com/") + FW_REPO + "/dist/";
+// O endereço acima pode entregar o manifesto antigo por uns 5 minutos (cache). A API
+// do GitHub atrasa no máximo cerca de 1 minuto, mas aceita só 60 consultas por hora.
+const String API_MANIFESTO = String("https://api.github.com/repos/") + FW_REPO +
+                             "/contents/manifest.json?ref=dist";
 
 SemaphoreHandle_t trava;
 Estado est;
@@ -69,6 +73,8 @@ bool baixar(const String &url, const Destino &destino) {
   cfg.crt_bundle_attach = esp_crt_bundle_attach;
   esp_http_client_handle_t http = esp_http_client_init(&cfg);
   if (!http) return false;
+  // Faz a API devolver o arquivo em si; os outros endereços ignoram.
+  esp_http_client_set_header(http, "Accept", "application/vnd.github.raw+json");
 
   bool ok = false;
   if (esp_http_client_open(http, 0) == ESP_OK &&
@@ -145,10 +151,13 @@ bool instalar(int nova, const String &arquivo, const String &sha256, size_t tama
 
 // Retorna true se conseguiu consultar o GitHub.
 bool verificarFirmware() {
-  String texto;
   JsonDocument doc;
-  if (!baixarTexto(BASE_DIST + "manifest.json", texto, 1024) ||
-      deserializeJson(doc, texto)) {
+  auto consultar = [&](const String &url) {
+    String texto;
+    return baixarTexto(url, texto, 1024) && !deserializeJson(doc, texto) &&
+           (doc["versao"] | 0) > 0;
+  };
+  if (!consultar(API_MANIFESTO) && !consultar(BASE_DIST + "manifest.json")) {
     mensagem("Sem resposta do GitHub");
     return false;
   }
@@ -306,7 +315,10 @@ void iniciar() {
 void batimento() { ultimoBatimento = millis(); }
 bool modoSeguro() { return seguro; }
 int versao() { return FW_VERSAO; }
-void verificarAgora() { pedido = true; }
+void verificarAgora() {
+  mensagem(estado().wifi ? "Verificando..." : "Sem Wi-Fi; verifico ao conectar");
+  pedido = true;
+}
 
 Estado estado() {
   Estado copia;
