@@ -105,6 +105,11 @@ bool noBotao(int32_t x, int32_t y, int bx, int bl) {
 
 void app::iniciar() {
   tela.setFont(&fonts::efontJA_16);
+  // Reiniciou sozinha no meio do uso: reabre o acesso, para um download poder continuar.
+  if (arquivos_sd::estavaAberto()) {
+    emArquivos = true;
+    arquivos_sd::abrir();
+  }
 }
 
 void app::atualizar() {

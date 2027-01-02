@@ -44,6 +44,10 @@ char senha[12] = "";               // sorteada uma vez e guardada na placa
 char autorizacao[48] = "";         // cabeçalho que o navegador deve mandar
 String desenhado;
 
+// Fica na memória que sobrevive a um reinício (mas não à falta de energia).
+constexpr uint32_t MARCA_ABERTO = 0x5DCA4D01;
+RTC_NOINIT_ATTR uint32_t marca;
+
 // --- Respostas HTTP -------------------------------------------------------
 
 esp_err_t responder(httpd_req_t *r, const char *status, const char *texto) {
@@ -468,6 +472,10 @@ httpd_handle_t ligarServidor() {
 void tarefa(void *) {
   httpd_handle_t servidor = nullptr;
   SPI.begin(SD_CLK, SD_MISO, SD_MOSI, SD_CS);
+  // A consulta ao GitHub, no núcleo 0, faz contas pesadas de HTTPS. Junto com o tráfego
+  // de um download, pode passar de 5 s sem folga, e a proteção contra travamento
+  // reinicia a placa. Ela volta a valer quando o acesso é desligado.
+  disableCore0WDT();
   WiFi.setSleep(false);  // conexão mais rápida e estável enquanto há acesso
   while (aberto) {
     if (!servidor && sistema::estado().wifi) servidor = ligarServidor();
@@ -480,6 +488,7 @@ void tarefa(void *) {
   if (montado) SD.end();
   montado = false;
   WiFi.setSleep(true);
+  enableCore0WDT();
   tarefaViva = false;
   vTaskDelete(nullptr);
 }
@@ -548,7 +557,15 @@ void arquivos_sd::abrir() {
   prepararSenha();
   situacao = ABRINDO;
   aberto = true;
+  marca = MARCA_ABERTO;
   desenhado = "";
+}
+
+bool arquivos_sd::estavaAberto() {
+  esp_reset_reason_t r = esp_reset_reason();
+  bool sozinha = r == ESP_RST_SW || r == ESP_RST_PANIC || r == ESP_RST_INT_WDT ||
+                 r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+  return sozinha && marca == MARCA_ABERTO;
 }
 
 void arquivos_sd::redesenhar() { desenhado = ""; }
@@ -557,6 +574,7 @@ bool arquivos_sd::atualizar(bool toque, int32_t x, int32_t y) {
   if (toque && x >= VOLTAR_X && x < VOLTAR_X + VOLTAR_L && y >= VOLTAR_Y &&
       y < VOLTAR_Y + VOLTAR_A) {
     aberto = false;
+    marca = 0;
     return false;
   }
   // Se a tarefa anterior ainda está desligando, tenta de novo na próxima volta.

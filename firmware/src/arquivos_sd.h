@@ -7,6 +7,7 @@ namespace arquivos_sd {
 
 void abrir();
 void redesenhar();
+bool estavaAberto();  // a placa reiniciou sozinha com a tela "Arquivos" aberta
 bool atualizar(bool toque, int32_t x, int32_t y);  // false: voltar ao painel
 
 }  // namespace arquivos_sd
