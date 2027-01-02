@@ -5,10 +5,12 @@
 #include <SD.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <diskio_impl.h>
 #include <esp_http_server.h>
 #include <esp_system.h>
 #include <ff.h>
 #include <mbedtls/base64.h>
+#include <sd_diskio.h>
 
 #include <memory>
 #include <new>
@@ -21,6 +23,13 @@
 
 using namespace arquivos_util;
 
+// Acesso direto ao cartão, da biblioteca SD; não aparecem no cabeçalho dela.
+DSTATUS ff_sd_initialize(uint8_t pdrv);
+DSTATUS ff_sd_status(uint8_t pdrv);
+DRESULT ff_sd_read(uint8_t pdrv, uint8_t *buffer, DWORD sector, UINT count);
+DRESULT ff_sd_write(uint8_t pdrv, const uint8_t *buffer, DWORD sector, UINT count);
+DRESULT ff_sd_ioctl(uint8_t pdrv, uint8_t cmd, void *buff);
+
 namespace {
 
 // Cartão no segundo SPI (VSPI); a tela usa o outro.
@@ -29,8 +38,13 @@ constexpr size_t BLOCO = 4096;
 constexpr int MAX_NIVEIS = 12;  // pastas dentro de pastas, no zip
 
 constexpr uint32_t FUNDO = 0x10161DU, FAIXA = 0x1F6F54U, TEXTO = 0xF2F4F5U;
-constexpr uint32_t FRACO = 0x9AA7B0U, CINZA = 0x2A353FU;
+constexpr uint32_t FRACO = 0x9AA7B0U, CINZA = 0x2A353FU, PERIGO = 0xB3261EU;
+constexpr int FORMATAR_Y = 142;  // mesma largura e altura do botão Voltar
 constexpr int VOLTAR_X = 20, VOLTAR_L = 280, VOLTAR_Y = 196, VOLTAR_A = 36;
+
+// A página só pede; quem confirma é o toque na tela da placa.
+enum Formato { F_NADA, F_PEDIDO, F_CONFIRMADO, F_FORMATANDO, F_PRONTO, F_CANCELADO, F_FALHOU };
+constexpr uint32_t PRAZO_FORMATO_MS = 60000;
 
 enum Situacao { SEM_WIFI, ABRINDO, SEM_CARTAO, PRONTO, ERRO };
 
@@ -43,6 +57,9 @@ SemaphoreHandle_t cartao = nullptr;
 char senha[12] = "";               // sorteada uma vez e guardada na placa
 char autorizacao[48] = "";         // cabeçalho que o navegador deve mandar
 String desenhado;
+volatile Formato formato = F_NADA;
+volatile uint32_t pedidoEm = 0;
+char resultado[120] = "";          // escrito antes de mudar `formato`
 
 // Fica na memória que sobrevive a um reinício (mas não à falta de energia).
 constexpr uint32_t MARCA_ABERTO = 0x5DCA4D01;
@@ -424,6 +441,28 @@ esp_err_t apagar(httpd_req_t *r) {
                    pasta ? "Só dá para apagar uma pasta vazia." : "Não consegui apagar.");
 }
 
+esp_err_t pedirFormato(httpd_req_t *r) {
+  if (!autorizado(r) || !pedidoDaPagina(r)) return ESP_OK;
+  if (formato == F_CONFIRMADO || formato == F_FORMATANDO)
+    return responder(r, "409 Conflict", "O cartão já está sendo formatado.");
+  pedidoEm = millis();
+  formato = F_PEDIDO;
+  return responder(r, "200 OK", "ok");
+}
+
+// Não usa o cartão: responde mesmo durante a formatação.
+esp_err_t verFormato(httpd_req_t *r) {
+  if (!autorizado(r)) return ESP_OK;
+  static const char *const NOMES[] = {"nada", "pedido", "formatando", "formatando",
+                                      "pronto", "cancelado", "falhou"};
+  Formato f = formato;
+  std::string s = std::string("{\"e\":\"") + NOMES[f] + "\",\"m\":" +
+                  json(f == F_PRONTO || f == F_FALHOU ? resultado : "") + "}";
+  httpd_resp_set_type(r, "application/json");
+  httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+  return httpd_resp_send(r, s.data(), s.size());
+}
+
 // --- Cartão e servidor ----------------------------------------------------
 
 void cuidarDoCartao() {
@@ -439,6 +478,92 @@ void cuidarDoCartao() {
   xSemaphoreGive(cartao);
 }
 
+// Informa blocos de 4 MB, para os dados começarem alinhados aos blocos físicos do
+// cartão. A biblioteca informa 1 setor, o que deixa a gravação mais lenta.
+DRESULT ioctlAlinhado(unsigned char pdrv, unsigned char cmd, void *b) {
+  if (cmd != GET_BLOCK_SIZE) return ff_sd_ioctl(pdrv, cmd, b);
+  *(DWORD *)b = 8192;
+  return RES_OK;
+}
+
+// Grava, lê e confere 1 MB no cartão recém-formatado.
+bool testarCartao(uint32_t &grava, uint32_t &le) {
+  constexpr int BLOCOS = 256;
+  const char *nome = "/teste.tmp";
+  std::unique_ptr<uint8_t[]> b(new (std::nothrow) uint8_t[BLOCO]);
+  if (!b) return false;
+  File f = SD.open(nome, FILE_WRITE);
+  bool ok = f;
+  uint32_t t = millis();
+  for (int i = 0; ok && i < BLOCOS; i++) {
+    memset(b.get(), i * 7 + 1, BLOCO);
+    ok = f.write(b.get(), BLOCO) == BLOCO;
+    respirar();
+  }
+  if (f) f.close();
+  grava = 1024000 / (millis() - t + 1);
+  if (ok) f = SD.open(nome);
+  ok = ok && f;
+  t = millis();
+  for (int i = 0; ok && i < BLOCOS; i++) {
+    ok = f.read(b.get(), BLOCO) == BLOCO;
+    for (size_t k = 0; ok && k < BLOCO; k++) ok = b[k] == (uint8_t)(i * 7 + 1);
+    respirar();
+  }
+  if (f) f.close();
+  le = 1024000 / (millis() - t + 1);
+  SD.remove(nome);
+  return ok;
+}
+
+// FAT32 com blocos de 32 KB: menos consultas à tabela em arquivos grandes.
+// Funciona também com cartões que a placa não lê, como os exFAT.
+void formatar() {
+  xSemaphoreTake(cartao, portMAX_DELAY);
+  formato = F_FORMATANDO;
+  SD.end();
+  montado = false;
+  FRESULT res = FR_NOT_READY;
+  uint8_t pdrv = sdcard_init(SD_CS, &SPI, 16000000);
+  if (pdrv != 0xFF) {
+    static const ff_diskio_impl_t ALINHADO = {ff_sd_initialize, ff_sd_status, ff_sd_read,
+                                              ff_sd_write, ioctlAlinhado};
+    ff_diskio_register(pdrv, &ALINHADO);
+    constexpr UINT TRABALHO = 8192;
+    char disco[3] = {(char)('0' + pdrv), ':', 0};
+    std::unique_ptr<uint8_t[]> b(new (std::nothrow) uint8_t[TRABALHO]);
+    res = FR_NOT_ENOUGH_CORE;
+    if (b) {
+      res = f_mkfs(disco, FM_FAT32, 32768, b.get(), TRABALHO);
+      // Cartões pequenos (até uns 2 GB) não aceitam blocos desse tamanho.
+      if (res == FR_MKFS_ABORTED) res = f_mkfs(disco, FM_FAT | FM_FAT32, 0, b.get(), TRABALHO);
+    }
+    sdcard_uninit(pdrv);
+  }
+  uint32_t grava = 0, le = 0;
+  Formato fim = F_FALHOU;
+  if (res == FR_OK) {
+    montado = SD.begin(SD_CS, SPI, 16000000, "/sd", 4) || SD.begin(SD_CS, SPI, 4000000, "/sd", 4);
+    if (!montado) {
+      strlcpy(resultado, "Formatei, mas não consegui abrir o cartão depois.", sizeof(resultado));
+    } else if (!testarCartao(grava, le)) {
+      strlcpy(resultado, "Formatei, mas o teste de gravação falhou. O cartão pode estar com defeito.",
+              sizeof(resultado));
+    } else {
+      snprintf(resultado, sizeof(resultado), "Gravação: %u KB/s. Leitura: %u KB/s.",
+               (unsigned)grava, (unsigned)le);
+      fim = F_PRONTO;
+    }
+  } else {
+    snprintf(resultado, sizeof(resultado), "Não consegui formatar (erro %d). Confira o encaixe do cartão.",
+             (int)res);
+  }
+  if (montado) tamanhoMB = SD.cardSize() / (1024 * 1024);
+  situacao = montado ? PRONTO : SEM_CARTAO;
+  formato = fim;
+  xSemaphoreGive(cartao);
+}
+
 httpd_handle_t ligarServidor() {
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.task_priority = 1;
@@ -447,6 +572,7 @@ httpd_handle_t ligarServidor() {
   c.core_id = 1;
   c.send_wait_timeout = 30;  // tolera falhas curtas do Wi-Fi sem perder o download
   c.max_open_sockets = 4;
+  c.max_uri_handlers = 12;
   c.lru_purge_enable = true;
   httpd_handle_t h = nullptr;
   if (httpd_start(&h, &c) != ESP_OK) return nullptr;
@@ -465,6 +591,8 @@ httpd_handle_t ligarServidor() {
   rota("/api/enviar", HTTP_POST, receber);
   rota("/api/pasta", HTTP_POST, criarPasta);
   rota("/api/apagar", HTTP_POST, apagar);
+  rota("/api/formatar", HTTP_GET, verFormato);
+  rota("/api/formatar", HTTP_POST, pedirFormato);
   return h;
 }
 
@@ -482,7 +610,8 @@ void tarefa(void *) {
     if (!sistema::estado().wifi) situacao = SEM_WIFI;
     else if (!servidor) situacao = ERRO;
     else cuidarDoCartao();
-    for (int i = 0; i < 30 && aberto; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    for (int i = 0; i < 30 && aberto && formato != F_CONFIRMADO; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    if (aberto && formato == F_CONFIRMADO) formatar();
   }
   if (servidor) httpd_stop(servidor);  // espera o pedido em andamento terminar
   if (montado) SD.end();
@@ -550,12 +679,67 @@ void desenhar(Situacao s, const String &ip) {
   tela.endWrite();
 }
 
+void botaoLargo(const char *s, int y, uint32_t cor) {
+  tela.fillRoundRect(VOLTAR_X, y, VOLTAR_L, VOLTAR_A, 6, cor);
+  tela.setTextColor(TEXTO, cor);
+  tela.drawString(s, VOLTAR_X + (VOLTAR_L - tela.textWidth(s)) / 2, y + 10);
+}
+
+void desenharFormato(bool pergunta) {
+  tela.startWrite();
+  tela.fillScreen(FUNDO);
+  tela.fillRect(0, 0, 320, 36, PERIGO);
+  tela.setTextColor(TEXTO, PERIGO);
+  tela.drawString("Formatar o cartão", 12, 10);
+  if (pergunta) {
+    escrever("Isso apaga TODOS os arquivos", 12, 54, TEXTO);
+    escrever("do cartão. Não dá para desfazer.", 12, 78, TEXTO);
+    escrever("O pedido vale por 1 minuto.", 12, 108, FRACO);
+    botaoLargo("Apagar tudo e formatar", FORMATAR_Y, PERIGO);
+    botaoLargo("Cancelar", VOLTAR_Y, CINZA);
+  } else {
+    escrever("Formatando...", 12, 80, TEXTO);
+    escrever("Não desligue a placa nem", 12, 112, FRACO);
+    escrever("retire o cartão.", 12, 136, FRACO);
+  }
+  tela.endWrite();
+}
+
+// Verdadeiro enquanto a tela de formatação estiver na frente da tela normal.
+bool telaFormato(bool toque, int32_t x, int32_t y) {
+  static Formato mostrado = F_NADA;
+  static uint32_t desde = 0;
+  Formato f = formato;
+  if (f != F_PEDIDO && f != F_CONFIRMADO && f != F_FORMATANDO) {
+    if (mostrado != F_NADA) desenhado = "";
+    mostrado = F_NADA;
+    return false;
+  }
+  if (f == F_CONFIRMADO) f = F_FORMATANDO;
+  if (f != mostrado || !desenhado.length()) {
+    if (f != mostrado) desde = millis();
+    mostrado = f;
+    desenhado = "formato";
+    desenharFormato(f == F_PEDIDO);
+  }
+  if (f != F_PEDIDO) return true;
+  if (millis() - pedidoEm > PRAZO_FORMATO_MS) {
+    formato = F_CANCELADO;
+  } else if (toque && millis() - desde > 1000 && x >= VOLTAR_X && x < VOLTAR_X + VOLTAR_L) {
+    // Ignora o primeiro segundo, para um toque já em andamento não confirmar.
+    if (y >= FORMATAR_Y && y < FORMATAR_Y + VOLTAR_A) formato = F_CONFIRMADO;
+    else if (y >= VOLTAR_Y && y < VOLTAR_Y + VOLTAR_A) formato = F_CANCELADO;
+  }
+  return true;
+}
+
 }  // namespace
 
 void arquivos_sd::abrir() {
   if (!cartao) cartao = xSemaphoreCreateMutex();
   prepararSenha();
   situacao = ABRINDO;
+  formato = F_NADA;
   aberto = true;
   marca = MARCA_ABERTO;
   desenhado = "";
@@ -571,6 +755,7 @@ bool arquivos_sd::estavaAberto() {
 void arquivos_sd::redesenhar() { desenhado = ""; }
 
 bool arquivos_sd::atualizar(bool toque, int32_t x, int32_t y) {
+  if (telaFormato(toque, x, y)) return true;
   if (toque && x >= VOLTAR_X && x < VOLTAR_X + VOLTAR_L && y >= VOLTAR_Y &&
       y < VOLTAR_Y + VOLTAR_A) {
     aberto = false;

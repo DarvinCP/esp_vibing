@@ -18,7 +18,7 @@ li .n{flex:1;min-width:0;overflow-wrap:anywhere;text-align:left;color:var(--t)}l
 #msg{min-height:24px;margin:12px 0;color:var(--s)}#msg.e{color:var(--p)}progress{width:100%;accent-color:var(--v)}
 body.solta ul{outline:3px dashed var(--v)}</style></head><body><main>
 <h1>Cartão SD</h1><div id="barra"><button class="v" id="env">Enviar arquivos</button>
-<button id="nova">Nova pasta</button><button id="tudo">Baixar esta pasta</button><button id="rec">Atualizar</button><input type="file" id="arq" multiple hidden></div>
+<button id="nova">Nova pasta</button><button id="tudo">Baixar esta pasta</button><button id="rec">Atualizar</button><button id="fmt" class="x">Formatar cartão</button><input type="file" id="arq" multiple hidden></div>
 <p id="onde"></p><ul id="lista"></ul><p id="msg" role="status"></p><progress id="prog" max="1" value="0" hidden></progress></main><script>
 const $=i=>document.getElementById(i),H={'X-SD':'1'};let dir='/',itens=[],ocupado=false;
 const junta=n=>(dir=='/'?'':dir)+'/'+n,url=(r,p)=>'/api/'+r+'?p='+encodeURIComponent(p);
@@ -53,6 +53,13 @@ diz('Enviando '+f.name+' ('+tam(f.size)+')');$('prog').value=0;await manda(f,jun
 await abre(dir);diz(k==1?'1 arquivo enviado':k+' arquivos enviados')}catch(e){await abre(dir);diz(e.message,1)}
 $('prog').hidden=true;trava(false)}
 $('env').onclick=()=>$('arq').click();$('arq').onchange=async e=>{await envia([...e.target.files]);e.target.value=''};$('rec').onclick=()=>vai(dir);$('tudo').onclick=()=>zipa(dir);
+$('fmt').onclick=async()=>{const q=prompt('Formatar apaga TODOS os arquivos do cartão, sem volta.\nDigite FORMATAR para continuar:');
+if(q==null)return;if(q.trim().toUpperCase()!='FORMATAR')return diz('Nada foi apagado: a palavra não confere.');
+trava(true);try{await pede('/api/formatar',{method:'POST',headers:H});for(let n=0;;){await new Promise(r=>setTimeout(r,1500));let s;
+try{s=await(await pede('/api/formatar')).json();n=0}catch(e){if(++n>20)throw e;continue}
+if(s.e=='pedido')diz('Confirme na tela da placa: toque em "Apagar tudo e formatar". O pedido vale por 1 minuto.');
+else if(s.e=='formatando')diz('Formatando... Não desligue a placa.');
+else{if(s.e=='pronto'){await abre('/');diz('Cartão formatado e testado. '+s.m)}else if(s.e=='falhou')diz(s.m,1);else diz('Formatação cancelada. Nada foi apagado.');break}}}catch(e){diz(e.message,1)}trava(false)};
 $('nova').onclick=async()=>{const n=prompt('Nome da pasta:');if(!n||!n.trim())return;
 try{await pede(url('pasta',junta(n.trim())),{method:'POST',headers:H});await abre(dir);diz('Pasta criada')}catch(e){diz(e.message,1)}};
 addEventListener('dragover',e=>{e.preventDefault();document.body.className='solta'});

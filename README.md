@@ -28,7 +28,8 @@ Depois disso, o cabo só é necessário para alimentar a placa.
 Toque em **Arquivos** na tela e abra no navegador, na mesma rede Wi-Fi, o endereço
 mostrado. Entre com o usuário e a senha da tela (a senha é sorteada uma vez e
 fica guardada só na placa). Dá para baixar, enviar e apagar arquivos, criar pastas e
-baixar uma pasta inteira em .zip (até 4000 itens e 4 GB). O cartão
+baixar uma pasta inteira em .zip (até 4000 itens e 4 GB). Também dá para formatar o cartão
+(FAT32, blocos de 32 KB, alinhado): a página pede e um toque na tela da placa confirma. O cartão
 precisa estar em FAT32. O acesso usa HTTP, sem criptografia, e desliga ao sair da tela.
 
 ## Proteções
