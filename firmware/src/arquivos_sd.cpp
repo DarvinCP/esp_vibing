@@ -1,11 +1,14 @@
 #include "arquivos_sd.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
+#include <WiFi.h>
 #include <esp_http_server.h>
+#include <esp_system.h>
+#include <ff.h>
 #include <mbedtls/base64.h>
-#include <time.h>
 
 #include <memory>
 #include <new>
@@ -37,7 +40,7 @@ volatile Situacao situacao = ABRINDO;
 volatile uint32_t tamanhoMB = 0;
 volatile bool montado = false;     // só muda com `cartao` em mãos
 SemaphoreHandle_t cartao = nullptr;
-char senha[12] = "";               // sorteada a cada vez que a placa liga
+char senha[12] = "";               // sorteada uma vez e guardada na placa
 char autorizacao[48] = "";         // cabeçalho que o navegador deve mandar
 String desenhado;
 
@@ -97,10 +100,42 @@ bool temCartao(httpd_req_t *r) {
   return false;
 }
 
-// Dá vez às outras tarefas durante cópias longas (evita o watchdog).
+// Dá vez às outras tarefas durante trabalhos longos.
 void respirar() {
-  static uint8_t n = 0;
-  if (++n % 8 == 0) vTaskDelay(1);
+  static uint32_t ultima = 0;
+  if (millis() - ultima < 20) return;
+  vTaskDelay(1);
+  ultima = millis();
+}
+
+// Lê uma pasta direto do sistema de arquivos. O openNextFile() do Arduino procura
+// cada arquivo desde o começo da pasta: com milhares de fotos, a placa travava.
+struct Pasta {
+  FF_DIR d;
+  bool ok;
+  explicit Pasta(const std::string &p) { ok = f_opendir(&d, ("0:" + p).c_str()) == FR_OK; }
+  ~Pasta() {
+    if (ok) f_closedir(&d);
+  }
+  // 1: leu um item; 0: acabou; -1: erro
+  int proximo(FILINFO &i) {
+    if (f_readdir(&d, &i) != FR_OK) return -1;
+    return i.fname[0] ? 1 : 0;
+  }
+};
+
+// Por que a placa ligou desta vez, para achar a causa se ela voltar a reiniciar.
+const char *motivoReinicio() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "ligada na energia";
+    case ESP_RST_SW: return "atualização ou comando";
+    case ESP_RST_PANIC: return "erro no programa";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "programa travado";
+    case ESP_RST_BROWNOUT: return "queda de energia";
+    default: return "outro";
+  }
 }
 
 // --- Pedidos --------------------------------------------------------------
@@ -118,21 +153,28 @@ esp_err_t listar(httpd_req_t *r) {
   if (!autorizado(r) || !lerCaminho(r, p)) return ESP_OK;
   Uso uso;
   if (!temCartao(r)) return ESP_OK;
-  File d = SD.open(p.c_str());
-  if (!d || !d.isDirectory()) return responder(r, "404 Not Found", "Pasta não encontrada.");
+  Pasta d(p);
+  if (!d.ok) return responder(r, "404 Not Found", "Pasta não encontrada.");
+  static FILINFO f;  // só a tarefa do servidor usa
+  static char diagnostico[96];
+  snprintf(diagnostico, sizeof(diagnostico), "v%d; reinicio %d; ligada ha %u min; memoria minima %u KB",
+           sistema::versao(), (int)esp_reset_reason(), (unsigned)(millis() / 60000),
+           (unsigned)(esp_get_minimum_free_heap_size() / 1024));
+  httpd_resp_set_hdr(r, "X-Placa", diagnostico);
   httpd_resp_set_type(r, "application/json");
   httpd_resp_set_hdr(r, "Cache-Control", "no-store");
   std::string s = "[";
   bool primeiro = true;
   while (aberto) {
-    File f = d.openNextFile();
-    if (!f) break;
-    bool pasta = f.isDirectory();
+    int lido = d.proximo(f);
+    if (lido < 0) return ESP_FAIL;
+    if (!lido) break;
+    bool pasta = f.fattrib & AM_DIR;
     if (!primeiro) s += ',';
     primeiro = false;
-    s += "{\"n\":" + json(f.name()) + ",\"d\":" + (pasta ? "1" : "0") + ",\"v\":" +
-         (!pasta && tipoVisivel(f.name()) ? "1" : "0") + ",\"t\":" +
-         String((uint32_t)(pasta ? 0 : f.size())).c_str() + "}";
+    s += "{\"n\":" + json(f.fname) + ",\"d\":" + (pasta ? "1" : "0") + ",\"v\":" +
+         (!pasta && tipoVisivel(f.fname) ? "1" : "0") + ",\"t\":" +
+         String((uint32_t)f.fsize).c_str() + "}";
     if (s.size() > 1000) {
       if (httpd_resp_send_chunk(r, s.data(), s.size()) != ESP_OK) return ESP_FAIL;
       s.clear();
@@ -186,29 +228,23 @@ esp_err_t baixar(httpd_req_t *r) {
 
 // --- Pasta inteira, em .zip ---
 
-uint32_t dataDos(time_t t) {
-  struct tm d;
-  if (!localtime_r(&t, &d) || d.tm_year < 80 || d.tm_year > 207) return arquivos_zip::DATA_VAZIA;
-  return (uint32_t)(d.tm_year - 80) << 25 | (d.tm_mon + 1) << 21 | d.tm_mday << 16 |
-         d.tm_hour << 11 | d.tm_min << 5 | d.tm_sec / 2;
-}
-
 // `caminho` e `nome` terminam em "/". Os dois são reaproveitados para poupar memória.
 bool percorrer(std::string &caminho, std::string &nome, int nivel,
                const arquivos_zip::Visita &visita) {
   if (nivel > MAX_NIVEIS) return false;
-  File d = SD.open(caminho.size() > 1 ? caminho.substr(0, caminho.size() - 1).c_str() : "/");
-  if (!d || !d.isDirectory()) return false;
+  Pasta d(caminho.size() > 1 ? caminho.substr(0, caminho.size() - 1) : caminho);
+  if (!d.ok) return false;
+  static FILINFO f;  // só a tarefa do servidor usa; copiado antes de entrar na subpasta
   size_t nc = caminho.size(), nn = nome.size();
   while (aberto) {
-    File f = d.openNextFile();
-    if (!f) return true;
+    int lido = d.proximo(f);
+    if (lido < 0) return false;
+    if (!lido) return true;
     arquivos_zip::Item i;
-    i.pasta = f.isDirectory();
-    i.tamanho = i.pasta ? 0 : f.size();
-    i.data = dataDos(f.getLastWrite());
-    std::string parte = f.name();
-    f.close();
+    i.pasta = f.fattrib & AM_DIR;
+    i.tamanho = i.pasta ? 0 : f.fsize;
+    i.data = f.fdate ? (uint32_t)f.fdate << 16 | f.ftime : arquivos_zip::DATA_VAZIA;
+    std::string parte = f.fname;
     respirar();
     if (nivel == 0 && parte == "System Volume Information") continue;  // lixo do Windows
     if (i.pasta) parte += '/';
@@ -403,7 +439,9 @@ httpd_handle_t ligarServidor() {
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.task_priority = 1;
   c.stack_size = 12288;  // o zip entra em pastas dentro de pastas
-  c.core_id = 0;
+  // Núcleo 1: no 0, ocupar o processador por 5 s reinicia a placa (watchdog).
+  c.core_id = 1;
+  c.send_wait_timeout = 30;  // tolera falhas curtas do Wi-Fi sem perder o download
   c.max_open_sockets = 4;
   c.lru_purge_enable = true;
   httpd_handle_t h = nullptr;
@@ -430,6 +468,7 @@ httpd_handle_t ligarServidor() {
 void tarefa(void *) {
   httpd_handle_t servidor = nullptr;
   SPI.begin(SD_CLK, SD_MISO, SD_MOSI, SD_CS);
+  WiFi.setSleep(false);  // conexão mais rápida e estável enquanto há acesso
   while (aberto) {
     if (!servidor && sistema::estado().wifi) servidor = ligarServidor();
     if (!sistema::estado().wifi) situacao = SEM_WIFI;
@@ -440,13 +479,20 @@ void tarefa(void *) {
   if (servidor) httpd_stop(servidor);  // espera o pedido em andamento terminar
   if (montado) SD.end();
   montado = false;
+  WiFi.setSleep(true);
   tarefaViva = false;
   vTaskDelete(nullptr);
 }
 
 void prepararSenha() {
   if (senha[0]) return;
-  snprintf(senha, sizeof(senha), "%08u", (unsigned)(esp_random() % 100000000));
+  Preferences p;
+  p.begin("arquivos");
+  if (p.getString("senha", senha, sizeof(senha)) != 9) {  // 8 números e o fim do texto
+    snprintf(senha, sizeof(senha), "%08u", (unsigned)(esp_random() % 100000000));
+    p.putString("senha", senha);
+  }
+  p.end();
   char par[24];
   int n = snprintf(par, sizeof(par), "sd:%s", senha);
   strcpy(autorizacao, "Basic ");
@@ -479,7 +525,8 @@ void desenhar(Situacao s, const String &ip) {
     escrever("Usuário: sd", 12, 98, TEXTO);
     escrever("Senha: " + String(senha), 12, 120, TEXTO);
     if (s == PRONTO) {
-      escrever("Cartão pronto: " + String(tamanhoMB / 1024.0f, 1) + " GB", 12, 150, FRACO);
+      escrever("Cartão pronto: " + String(tamanhoMB / 1024.0f, 1) + " GB", 12, 146, FRACO);
+      escrever(String("Reinício: ") + motivoReinicio(), 12, 168, FRACO);
     } else if (s == SEM_CARTAO) {
       escrever("Cartão não encontrado.", 12, 148, TEXTO);
       escrever("Confira o encaixe. Use FAT32.", 12, 170, FRACO);
@@ -518,7 +565,7 @@ bool arquivos_sd::atualizar(bool toque, int32_t x, int32_t y) {
   ultima = millis();
   if (!tarefaViva) {
     tarefaViva = true;
-    if (xTaskCreatePinnedToCore(tarefa, "arquivos", 6144, nullptr, 1, nullptr, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(tarefa, "arquivos", 6144, nullptr, 1, nullptr, 1) != pdPASS) {
       tarefaViva = false;
       situacao = ERRO;
     }
