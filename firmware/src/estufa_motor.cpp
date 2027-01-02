@@ -14,58 +14,6 @@ constexpr float PLANO = 0.66f;                     // abertura da câmera
 constexpr float PROJ = LARG / 2 / PLANO;           // altura de uma parede a 1 casa
 constexpr float RAIO = 0.22f;                      // tamanho do jogador
 
-// # tijolo  % metal  & vidro com trepadeiras  S saída  P início
-// b besouro  f fungo  + vida  e bateria
-const char *const MAPAS[FASES][LADO] = {
-    {"################",
-     "#P....#........#",
-     "#.....#..b.....#",
-     "#.....#........#",
-     "###.###...&&&..#",
-     "#.........&.e..#",
-     "#..b......&....#",
-     "#.........&&&.&&",
-     "#%%%%.%%%......#",
-     "#.......%......#",
-     "#.+.....%..f...#",
-     "#.......%......#",
-     "#....b..%%.%%%%%",
-     "#..............#",
-     "#.........b....S",
-     "################"},
-    {"%%%%%%%%%%%%%%%%",
-     "%P..%......b...%",
-     "%...%..........%",
-     "%...%..%%%%%...%",
-     "%......%...%...%",
-     "%...%..%.f.....%",
-     "%%.%%..%...%..e%",
-     "%......%%%%%...%",
-     "%..b...........%",
-     "%......&&.&&&&&&",
-     "&&&.&&&&....b..&",
-     "&..............&",
-     "&..b...&.......&",
-     "&......&..f..+.&",
-     "&+.e...&.......&",
-     "&&&&&&&&&&&&&S&&"},
-    {"&&&&&&&&&&&&&&&&",
-     "&P.....&...f...&",
-     "&......&.......&",
-     "&..&...&..b....&",
-     "&..&...........&",
-     "&..&&&&&&&&.&&&&",
-     "&..b.......b...&",
-     "&..............&",
-     "&##.#####.##..e&",
-     "#.......#......#",
-     "#.b...+.#..f...#",
-     "#.......#......#",
-     "#%%%.%%%%..b..##",
-     "#..............#",
-     "S...b...e...+..#",
-     "################"}};
-
 enum Tipo : uint8_t { NADA, BESOURO, FUNGO, VIDA, BATERIA };
 
 struct Objeto {
@@ -97,31 +45,10 @@ const uint8_t RGB[32][3] = {
     {220, 44, 40},   {60, 210, 90},   {250, 214, 70},  {80, 180, 250},  {255, 150, 50},
     {92, 110, 40},   {96, 104, 116}};
 
-// Figuras de 16x16 simétricas: só a metade esquerda é guardada.
-const char *const FIG_BESOURO[16] = {
-    ".....k..", "....k...", ".....k..", "....kkkk", "...kCCCC", "k.kCyyCC",
-    ".kkCyyCk", "..kCCCCk", "k.kcCCCk", ".kkcCCCk", "..kccCCk", "k.kccCCk",
-    ".kkkccck", "...kkkkk", "..k..k..", ".k..k..."};
-const char *const FIG_FUNGO[16] = {
-    "........", ".....HHH", "...HHHpp", "..HHHHpp", ".HppHHHH", ".HppHHHH",
-    "hHHHHHHH", "hhhhhhhh", ".....tkt", ".....kyk", ".....tkt", ".....ttt",
-    ".....tkk", "....tttt", "....tttt", "...ttttt"};
-const char *const FIG_MORTO[16] = {
-    "........", "........", "........", "........", "........", "........", "........",
-    "........", "........", "........", "........", ".....s..", "..s..sss", "...sssCs",
-    ".sssCsss", "..ssssss"};
-const char *const FIG_VIDA[16] = {
-    "........", "........", "........", "........", "........", "........", "........",
-    ".....kkk", ".kkkkkkk", ".kwwwwww", ".kwwwwrr", ".kwwwwrr", ".kwwrrrr", ".kwwrrrr",
-    ".kwwwwrr", ".kkkkkkk"};
-const char *const FIG_BATERIA[16] = {
-    "........", "........", "........", "........", "........", "........", "......gg",
-    "....kkkk", "....kaaa", "....kaaA", "....kaAA", "....kAAA", "....kaaA", "....kaaA",
-    "....kaaa", "....kkkk"};
-const char *const FIG_ESPORO[16] = {
-    "........", "........", "........", "........", ".......o", "......oo", ".....ooy",
-    "....ooyy", "....ooyy", ".....ooy", "......oo", ".......o", "........", "........",
-    "........", "........"};
+// Figuras de 16x16 simétricas: só a metade esquerda é guardada. Vêm do cartão.
+enum Figura : uint8_t { F_BESOURO, F_FUNGO, F_MORTO, F_VIDA, F_BATERIA, F_ESPORO, TOTAL_FIG };
+const char *const NOMES_FIG[TOTAL_FIG] = {"besouro", "fungo", "morto", "vida", "bateria", "esporo"};
+uint8_t figuras[TOTAL_FIG][16][8];
 
 uint8_t corDaLetra(char c) {
   switch (c) {
@@ -140,8 +67,23 @@ uint8_t corDaLetra(char c) {
     case 'a': return AZUL;
     case 'A': return AMARELO;
     case 'o': return LARANJA;
-    default: return TRANSP;
+    case '.': return TRANSP;
+    default: return 255;  // letra desconhecida
   }
+}
+
+// Devolve a próxima linha útil do texto, sem espaços no fim. Pula linhas vazias e as
+// que começam com ";".
+bool linha(const char *&p, const char *fim, const char *&ini, int &n) {
+  while (p < fim) {
+    ini = p;
+    while (p < fim && *p != '\n') p++;
+    n = p - ini;
+    if (p < fim) p++;
+    while (n && (ini[n - 1] == '\r' || ini[n - 1] == ' ')) n--;
+    if (n && *ini != ';') return true;
+  }
+  return false;
 }
 
 char casas[LADO][LADO];
@@ -369,7 +311,7 @@ void desenharParedes(uint8_t *q) {
 }
 
 // `altura` é o tamanho em casas; `base`, a distância do chão.
-void desenharFigura(uint8_t *q, const char *const *fig, float x, float y, float altura,
+void desenharFigura(uint8_t *q, Figura fig, float x, float y, float altura,
                     float base, bool branco, bool acesa) {
   float dx = x - px, dy = y - py, c = cosf(ang), s = sinf(ang);
   float longe = dx * c + dy * s, lado = -dx * s + dy * c;
@@ -388,7 +330,7 @@ void desenharFigura(uint8_t *q, const char *const *fig, float x, float y, float 
     if (u > 7) u = 15 - u;
     for (int lin = y0; lin < y1; lin++) {
       int v = (int)((lin - topo) * esc);
-      uint8_t cor = corDaLetra(fig[v > 15 ? 15 : v][u]);
+      uint8_t cor = figuras[fig][v > 15 ? 15 : v][u];
       if (cor) q[lin * LARG + col] = branco ? BRANCO * 8 : cor * 8 + n;
     }
   }
@@ -411,15 +353,15 @@ void desenharObjetos(uint8_t *q) {
   for (int k = 0; k < n; k++) {
     const Objeto &o = objetos[ordem[k]];
     bool pisca = o.clarao > 0;
-    if (praga(o) && o.golpes <= 0) desenharFigura(q, FIG_MORTO, o.x, o.y, 0.6f, 0, false, false);
+    if (praga(o) && o.golpes <= 0) desenharFigura(q, F_MORTO, o.x, o.y, 0.6f, 0, false, false);
     else if (o.tipo == BESOURO)
-      desenharFigura(q, FIG_BESOURO, o.x, o.y, 0.66f,
+      desenharFigura(q, F_BESOURO, o.x, o.y, 0.66f,
                      o.acordado ? 0.04f * fabsf(sinf(relogio * 9 + ordem[k])) : 0, pisca, false);
-    else if (o.tipo == FUNGO) desenharFigura(q, FIG_FUNGO, o.x, o.y, 0.8f, 0, pisca, false);
-    else desenharFigura(q, o.tipo == VIDA ? FIG_VIDA : FIG_BATERIA, o.x, o.y, 0.45f, 0, false, false);
+    else if (o.tipo == FUNGO) desenharFigura(q, F_FUNGO, o.x, o.y, 0.8f, 0, pisca, false);
+    else desenharFigura(q, o.tipo == VIDA ? F_VIDA : F_BATERIA, o.x, o.y, 0.45f, 0, false, false);
   }
   for (const Esporo &e : esporos)
-    if (e.ativo) desenharFigura(q, FIG_ESPORO, e.x, e.y, 0.4f, 0.25f, false, true);
+    if (e.ativo) desenharFigura(q, F_ESPORO, e.x, e.y, 0.4f, 0.25f, false, true);
 }
 
 void ret(uint8_t *q, int x, int y, int l, int a, uint8_t v) {
@@ -479,23 +421,50 @@ void novoJogo() {
   pontosAtuais = 0;
 }
 
-void carregarFase(int fase) {
-  if (fase < 0 || fase >= FASES) fase = 0;
+bool carregarFiguras(const char *texto, size_t tamanho) {
+  const char *p = texto, *fim = texto + tamanho, *l;
+  int n;
+  uint32_t vistas = 0;
+  while (linha(p, fim, l, n)) {
+    int f = 0;
+    while (f < TOTAL_FIG && ((int)strlen(NOMES_FIG[f]) != n || memcmp(NOMES_FIG[f], l, n))) f++;
+    if (f == TOTAL_FIG) return false;
+    for (int j = 0; j < 16; j++) {
+      if (!linha(p, fim, l, n) || n != 8) return false;
+      for (int i = 0; i < 8; i++)
+        if ((figuras[f][j][i] = corDaLetra(l[i])) == 255) return false;
+    }
+    vistas |= 1u << f;
+  }
+  return vistas == (1u << TOTAL_FIG) - 1;
+}
+
+bool carregarFase(const char *texto, size_t tamanho) {
+  const char *p = texto, *fim = texto + tamanho, *l;
+  int n, inicios = 0, saidas = 0;
   nObjetos = 0;
   for (Esporo &e : esporos) e.ativo = false;
   esperaTiro = clarao = dor = relogio = balanco = 0;
   energiaAtual = ENERGIA_MAX;
   px = py = 1.5f;
   ang = PI_ / 4;
-  for (int j = 0; j < LADO; j++)
+  for (int j = 0; j < LADO; j++) {
+    if (!linha(p, fim, l, n) || n != LADO) return false;
     for (int i = 0; i < LADO; i++) {
-      char c = MAPAS[fase][j][i];
+      char c = l[i];
+      bool borda = !i || !j || i == LADO - 1 || j == LADO - 1;
+      if (!c || !strchr(borda ? "#%&S" : "#%&S.Pbf+e", c)) return false;
       Tipo t = c == 'b' ? BESOURO : c == 'f' ? FUNGO : c == '+' ? VIDA : c == 'e' ? BATERIA : NADA;
-      if (c == 'P') px = i + 0.5f, py = j + 0.5f;
-      if (t != NADA && nObjetos < MAX_OBJ)
+      if (c == 'P') px = i + 0.5f, py = j + 0.5f, inicios++;
+      if (c == 'S') saidas++;
+      if (t != NADA) {
+        if (nObjetos == MAX_OBJ) return false;
         objetos[nObjetos++] = {t, i + 0.5f, j + 0.5f, (int8_t)(t == FUNGO ? 3 : 2), false, 0, 0};
+      }
       casas[j][i] = t != NADA || c == 'P' ? '.' : c;
     }
+  }
+  return inicios == 1 && saidas > 0 && !linha(p, fim, l, n);
 }
 
 Situacao passo(const Entrada &e, float dt) {

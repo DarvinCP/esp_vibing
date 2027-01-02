@@ -1,5 +1,6 @@
 #pragma once
-// "Estufa Sombria": tela, toque e fases. As regras e o 3D ficam em estufa_motor.
+// "Estufa Sombria": tela, toque e fases. Figuras e fases
+// vêm do cartão (/jogos/estufa); o recorde fica em /salvos. As regras e o 3D ficam em estufa_motor.
 #include <stdint.h>
 
 namespace estufa {

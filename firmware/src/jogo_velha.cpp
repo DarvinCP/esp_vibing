@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "cartao.h"
+#include "cartao_util.h"
 #include "tela.h"
 #include "velha_logica.h"
 
@@ -11,6 +13,7 @@ using namespace velha;
 
 constexpr uint32_t FUNDO = 0x10161DU, FAIXA = 0x1F6F54U, TEXTO = 0xF2F4F5U;
 constexpr uint32_t FRACO = 0x9AA7B0U, GRADE = 0x4A5864U, CINZA = 0x2A353FU;
+constexpr uint32_t PERIGO = 0xB3261EU;
 constexpr uint32_t COR_X = 0xFFB347U, COR_O = 0x5CC8FFU;
 constexpr uint32_t ESPERA_PLACA = 500;  // ms, para a jogada da placa ser percebida
 
@@ -25,20 +28,55 @@ struct Botao {
 constexpr Botao FACIL{20, 76, 136, 48, "Fácil"};
 constexpr Botao DIFICIL{164, 76, 136, 48, "Difícil"};
 constexpr Botao DUPLA{20, 136, 280, 44, "Dois jogadores"};
-constexpr Botao VOLTAR{20, 192, 280, 36, "Voltar aos jogos"};
+constexpr Botao VOLTAR{20, 192, 136, 36, "Voltar"};
+constexpr Botao ZERAR{164, 192, 136, 36, "Zerar placar"};
 constexpr Botao NOVA{228, 146, 84, 38, "Nova"};
 constexpr Botao MENU{228, 192, 84, 38, "Menu"};
 
 constexpr int TAB_X = 8, TAB_Y = 15, CASA = 70;
 constexpr int LADO_X = 228, LADO_L = 84;
 
-enum Modo : uint8_t { CONTRA_FACIL, CONTRA_DIFICIL, EM_DUPLA };
+enum Modo : uint8_t { CONTRA_FACIL, CONTRA_DIFICIL, EM_DUPLA, MODOS };
+const char *const NOMES[MODOS] = {"facil", "dificil", "dupla"};
 
 bool escolhendo = true, redesenho = true;
 Modo modo = CONTRA_FACIL;
 uint8_t casas[9], vez = X, comeca = X, fim = VAZIO;
-int pontosX = 0, pontosO = 0, empates = 0;
+// Placar de cada modo, guardado no cartão. Sem cartão, vale até desligar a placa.
+struct Placar {
+  int x = 0, o = 0, empates = 0;
+} placares[MODOS];
+bool placarLido = false, confirmarZerar = false;
 uint32_t desde = 0;  // início da vez atual
+
+Placar &placar() { return placares[modo]; }
+
+// Soma o placar do cartão ao da memória, uma vez só, quando o cartão aparecer.
+void lerPlacar() {
+  std::string t;
+  cartao::Situacao c = cartao::situacao();
+  if (placarLido || c == cartao::AUSENTE || c == cartao::PROCURANDO) return;
+  placarLido = true;
+  if (!cartao::lerSalvo("velha", t)) return;
+  for (int m = 0; m < MODOS; m++) {
+    std::string n = NOMES[m];
+    placares[m].x += cartao_util::numero(t, (n + "_x").c_str(), 0);
+    placares[m].o += cartao_util::numero(t, (n + "_o").c_str(), 0);
+    placares[m].empates += cartao_util::numero(t, (n + "_empates").c_str(), 0);
+  }
+}
+
+void salvarPlacar() {
+  lerPlacar();
+  std::string t;
+  for (int m = 0; m < MODOS; m++) {
+    char s[96];
+    snprintf(s, sizeof(s), "%s_x %d\n%s_o %d\n%s_empates %d\n", NOMES[m], placares[m].x,
+             NOMES[m], placares[m].o, NOMES[m], placares[m].empates);
+    t += s;
+  }
+  cartao::salvar("velha", t);
+}
 
 int largura(const char *s) { return tela.textWidth(s); }
 
@@ -75,6 +113,8 @@ void desenharEscolha() {
   botao(DIFICIL, FAIXA);
   botao(DUPLA, FAIXA);
   botao(VOLTAR, CINZA);
+  if (confirmarZerar) botao({ZERAR.x, ZERAR.y, ZERAR.l, ZERAR.a, "Confirmar?"}, PERIGO);
+  else botao(ZERAR, CINZA);
 }
 
 void desenharPeca(int i) {
@@ -119,11 +159,11 @@ void desenharSituacao() {
 void desenharPlacar() {
   char s[16];
   tela.fillRect(LADO_X, 68, LADO_L, 64, FUNDO);
-  snprintf(s, sizeof(s), modo == EM_DUPLA ? "X: %d" : "Você: %d", pontosX);
+  snprintf(s, sizeof(s), modo == EM_DUPLA ? "X: %d" : "Você: %d", placar().x);
   escrever(s, LADO_X, 68, COR_X);
-  snprintf(s, sizeof(s), modo == EM_DUPLA ? "O: %d" : "Placa: %d", pontosO);
+  snprintf(s, sizeof(s), modo == EM_DUPLA ? "O: %d" : "Placa: %d", placar().o);
   escrever(s, LADO_X, 90, COR_O);
-  snprintf(s, sizeof(s), "Empate: %d", empates);
+  snprintf(s, sizeof(s), "Empate: %d", placar().empates);
   escrever(s, LADO_X, 112, FRACO);
 }
 
@@ -155,7 +195,6 @@ void novaPartida() {
 void comecar(Modo m) {
   modo = m;
   escolhendo = false;
-  pontosX = pontosO = empates = 0;
   comeca = X;
   novaPartida();
 }
@@ -164,9 +203,9 @@ void jogar(int i) {
   casas[i] = vez;
   int trio = -1;
   fim = resultado(casas, &trio);
-  if (fim == X) pontosX++;
-  else if (fim == O) pontosO++;
-  else if (fim == EMPATE) empates++;
+  if (fim == X) placar().x++;
+  else if (fim == O) placar().o++;
+  else if (fim == EMPATE) placar().empates++;
   else vez = outro(vez);
   desde = millis();
 
@@ -176,6 +215,7 @@ void jogar(int i) {
   desenharSituacao();
   if (fim) desenharPlacar();
   tela.endWrite();
+  if (fim) salvarPlacar();
 }
 
 int casaTocada(int32_t x, int32_t y) {
@@ -187,6 +227,8 @@ int casaTocada(int32_t x, int32_t y) {
 }  // namespace
 
 void jogo_velha::abrir() {
+  lerPlacar();
+  confirmarZerar = false;
   escolhendo = true;
   redesenho = true;
 }
@@ -200,6 +242,16 @@ bool jogo_velha::atualizar(bool toque, int32_t x, int32_t y) {
       else if (DIFICIL.tem(x, y)) comecar(CONTRA_DIFICIL);
       else if (DUPLA.tem(x, y)) comecar(EM_DUPLA);
       else if (VOLTAR.tem(x, y)) return false;
+      else if (ZERAR.tem(x, y) && confirmarZerar) {
+        for (Placar &p : placares) p = Placar();
+        placarLido = true;  // não traz de volta o placar antigo
+        salvarPlacar();
+        confirmarZerar = false;
+        redesenho = true;
+      } else if (ZERAR.tem(x, y) || confirmarZerar) {  // tocar fora desiste
+        confirmarZerar = !confirmarZerar;
+        redesenho = true;
+      }
     }
   } else if (toque && MENU.tem(x, y)) {
     abrir();

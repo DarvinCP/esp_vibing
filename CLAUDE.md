@@ -12,6 +12,9 @@ Placa ESP32-2432S028: ESP32 clássico, 4 MB de flash, tela 320x240, toque resist
 4. Em `app::atualizar()`, não bloqueie: use `millis()`, não `delay()` longo.
 5. Nunca grave senhas, tokens ou dados pessoais: o repositório é público.
 6. Compilar não prova que funciona. Peça ao usuário para conferir a versão e a tela.
+7. Dados de jogos (fases, figuras, sons, textos longos) ficam em `cartao/jogos/<jogo>/`, não
+   no firmware. Leia-os com `cartao::ler()` e guarde recordes com `cartao::salvar()`. O jogo
+   deve avisar na tela se o cartão ou um arquivo faltar, e nunca travar com um arquivo errado.
 
 Pinos livres: IO22 e IO27 (bons para I2C) e IO35 (só entrada, sem pull-up).
 Em uso: 2, 12-15, 21 (tela); 25, 32, 33, 36, 39 (toque); 5, 18, 19, 23 (SD);

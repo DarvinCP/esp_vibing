@@ -5,6 +5,7 @@ Firmware para a ESP32-2432S028 que se atualiza sozinho a partir deste repositór
 | O que mudar | Onde | Como chega à placa |
 |---|---|---|
 | Textos, brilho, limite do alerta | `config.json` | Direto, sem recompilar |
+| Fases e figuras dos jogos | `cartao/jogos/` | A placa copia para o cartão SD |
 | Tela, sensores, verificações | `firmware/src/app.cpp` | O GitHub compila e a placa instala |
 
 A placa consulta o GitHub a cada 5 minutos. O GitHub pode levar mais alguns
@@ -23,14 +24,18 @@ minutos para entregar o arquivo novo, por causa do cache.
 
 Depois disso, o cabo só é necessário para alimentar a placa.
 
-## Arquivos do cartão SD
+## Dados dos jogos no cartão SD
 
-Toque em **Arquivos** na tela e abra no navegador, na mesma rede Wi-Fi, o endereço
-mostrado. Entre com o usuário e a senha da tela (a senha é sorteada uma vez e
-fica guardada só na placa). Dá para baixar, enviar e apagar arquivos, criar pastas e
-baixar uma pasta inteira em .zip (até 4000 itens e 4 GB). Também dá para formatar o cartão
-(FAT32, blocos de 32 KB, alinhado): a página pede e um toque na tela da placa confirma. O cartão
-precisa estar em FAT32. O acesso usa HTTP, sem criptografia, e desliga ao sair da tela.
+O código dos jogos fica no firmware. Fases, figuras e outros dados ficam no cartão
+micro SD (FAT32), e a origem deles é a pasta `cartao/` deste repositório:
+
+| No GitHub | No cartão | O que é |
+|---|---|---|
+| `cartao/jogos/<jogo>/` | `/jogos/<jogo>/` | Dados do jogo. A placa copia pelo Wi-Fi |
+| (não existe) | `/salvos/<jogo>.txt` | Recordes e placares. Só existem no cartão |
+
+A placa procura dados novos 45 segundos depois de ligar, a cada 30 minutos e ao tocar
+em **Verificar**. Não é preciso recompilar. O formato está em `cartao/LEIA-ME.md`.
 
 ## Proteções
 
